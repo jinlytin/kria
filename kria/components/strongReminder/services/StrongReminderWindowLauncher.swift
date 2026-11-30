@@ -190,8 +190,6 @@ final class StrongReminderWindowLauncher: NSObject, NSWindowDelegate {
         }
         detach()
         workbenchWindow = parent
-        NotificationCenter.default.post(name: .strongReminderVisibilityChanged, object: parent,
-                                        userInfo: ["isVisible": true])
         originalParentShadow = parent.hasShadow
         parent.hasShadow = false
         if parent.isMiniaturized { parent.deminiaturize(nil) }
@@ -228,8 +226,6 @@ final class StrongReminderWindowLauncher: NSObject, NSWindowDelegate {
             NotificationCenter.default.removeObserver(self, name: nil, object: workbenchWindow)
             if let editorWindow { workbenchWindow.removeChildWindow(editorWindow) }
             if let originalParentShadow { workbenchWindow.hasShadow = originalParentShadow }
-            NotificationCenter.default.post(name: .strongReminderVisibilityChanged, object: workbenchWindow,
-                                            userInfo: ["isVisible": false])
         }
         originalParentShadow = nil
         workbenchWindow = nil

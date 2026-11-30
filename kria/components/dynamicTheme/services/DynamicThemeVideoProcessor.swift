@@ -31,6 +31,64 @@ nonisolated enum DynamicThemeVideoProcessor {
     static let workbenchGenerationLabelRegion = CGRect(x: 40.0 / 704, y: 28.0 / 1248,
                                                        width: 106.0 / 704, height: 50.0 / 1248)
 
+    struct RegionFadeOut: Sendable {
+        let region: CGRect
+        let startTime: Double
+        let endTime: Double
+
+        func opacity(at time: Double) -> Double {
+            guard time.isFinite, startTime.isFinite, endTime.isFinite, endTime > startTime else { return 1 }
+            if time <= startTime { return 1 }
+            if time >= endTime { return 0 }
+            let t = (time - startTime) / (endTime - startTime)
+            return 1 - t * t * (3 - 2 * t)
+        }
+    }
+
+    // Verified against frames 114...120: these edge regions contain butterflies, never the person.
+    // Fade during the final seven frames and keep the final three frames completely clean (24 fps).
+    static func workbenchButterflyFadeOuts(duration: Double) -> [RegionFadeOut] {
+        guard duration.isFinite, duration > 7.0 / 24 else { return [] }
+        let regions = [
+            CGRect(x: 0, y: 360.0 / 1248, width: 120.0 / 704, height: 215.0 / 1248),
+            CGRect(x: 638.0 / 704, y: 480.0 / 1248, width: 66.0 / 704, height: 280.0 / 1248)
+        ]
+        return regions.map { RegionFadeOut(region: $0, startTime: duration - 7.0 / 24,
+                                           endTime: duration - 3.0 / 24) }
+    }
+
+    // Scale all premultiplied BGRA channels together; alpha-only fading would leave colored fringes.
+    static func fadeOutRegions(in buffer: CVPixelBuffer, at time: Double, fades: [RegionFadeOut]) throws {
+        let active = fades.filter { $0.opacity(at: time) < 1 }
+        guard !active.isEmpty else { return }
+        guard CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA,
+              CVPixelBufferLockBaseAddress(buffer, []) == kCVReturnSuccess else {
+            throw ProcessingError.cannotAllocateFrame
+        }
+        defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
+        guard let address = CVPixelBufferGetBaseAddress(buffer) else { throw ProcessingError.cannotAllocateFrame }
+        let bytes = address.assumingMemoryBound(to: UInt8.self)
+        let width = CVPixelBufferGetWidth(buffer), height = CVPixelBufferGetHeight(buffer)
+        let stride = CVPixelBufferGetBytesPerRow(buffer)
+        for fade in active {
+            let region = fade.region.intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
+            guard !region.isNull, region.width > 0, region.height > 0 else { continue }
+            let x0 = max(0, Int(ceil(region.minX * Double(width) - 0.5)))
+            let y0 = max(0, Int(ceil(region.minY * Double(height) - 0.5)))
+            let x1 = min(width, Int(ceil(region.maxX * Double(width) - 0.5)))
+            let y1 = min(height, Int(ceil(region.maxY * Double(height) - 0.5)))
+            let opacity = fade.opacity(at: time)
+            for y in y0..<y1 {
+                for x in x0..<x1 {
+                    let offset = y * stride + x * 4
+                    for channel in 0..<4 {
+                        bytes[offset + channel] = UInt8((Double(bytes[offset + channel]) * opacity).rounded())
+                    }
+                }
+            }
+        }
+    }
+
     static func opacity(red: Double, green: Double, blue: Double, background: BackgroundColor) -> Double {
         let distance = sqrt(pow(red - background.red, 2) + pow(green - background.green, 2)
                             + pow(blue - background.blue, 2))
@@ -131,7 +189,8 @@ nonisolated enum DynamicThemeVideoProcessor {
         }
     }
 
-    static func export(source: URL, destination: URL, transparentRegions: [CGRect] = []) async throws {
+    static func export(source: URL, destination: URL, transparentRegions: [CGRect] = [],
+                       fadeOuts: [RegionFadeOut] = []) async throws {
         // AVAssetWriter refuses existing destinations; never overwrite the user's source.
         let asset = AVURLAsset(url: source)
         guard let track = try await asset.loadTracks(withMediaType: .video).first else {
@@ -191,7 +250,9 @@ nonisolated enum DynamicThemeVideoProcessor {
                               let buffer else { throw ProcessingError.cannotAllocateFrame }
                         try removeBackground(from: sourceBuffer, to: buffer, background: background,
                                              transparentRegions: transparentRegions)
-                        guard adaptor.append(buffer, withPresentationTime: CMSampleBufferGetPresentationTimeStamp(sample)) else {
+                        let time = CMSampleBufferGetPresentationTimeStamp(sample)
+                        try fadeOutRegions(in: buffer, at: CMTimeGetSeconds(time), fades: fadeOuts)
+                        guard adaptor.append(buffer, withPresentationTime: time) else {
                             throw ProcessingError.exportFailed(writer.error?.localizedDescription ?? "无法写入画面")
                         }
                         count += 1
@@ -227,14 +288,22 @@ nonisolated enum DynamicThemeVideoProcessor {
 private enum DynamicThemeExportCommand {
     static func main() async throws {
         let arguments = CommandLine.arguments
-        guard arguments.count == 3 || (arguments.count == 4 && arguments[3] == "--remove-generation-label") else {
+        let flags = Set(arguments.dropFirst(3))
+        guard arguments.count >= 3,
+              flags.isSubset(of: ["--remove-generation-label", "--fade-ending-butterflies"]) else {
             throw DynamicThemeVideoProcessor.ProcessingError.exportFailed(
-                "需要输入视频与输出 MOV 路径，可选 --remove-generation-label 清除工作台素材左上角标识")
+                "需要输入视频与输出 MOV 路径，可选 --remove-generation-label 清除标识、--fade-ending-butterflies 渐隐末尾蝴蝶")
         }
-        let regions = arguments.count == 4 ? [DynamicThemeVideoProcessor.workbenchGenerationLabelRegion] : []
+        let source = URL(fileURLWithPath: arguments[1])
+        let regions = flags.contains("--remove-generation-label") ? [DynamicThemeVideoProcessor.workbenchGenerationLabelRegion] : []
+        var fades: [DynamicThemeVideoProcessor.RegionFadeOut] = []
+        if flags.contains("--fade-ending-butterflies") {
+            let duration = try await AVURLAsset(url: source).load(.duration)
+            fades = DynamicThemeVideoProcessor.workbenchButterflyFadeOuts(duration: CMTimeGetSeconds(duration))
+        }
         try await DynamicThemeVideoProcessor.export(
-            source: URL(fileURLWithPath: arguments[1]),
-            destination: URL(fileURLWithPath: arguments[2]), transparentRegions: regions)
+            source: source, destination: URL(fileURLWithPath: arguments[2]),
+            transparentRegions: regions, fadeOuts: fades)
         print("透明主题视频已导出")
     }
 }

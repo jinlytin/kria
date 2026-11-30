@@ -108,6 +108,48 @@ final class StrongReminderTests: XCTestCase {
         XCTAssertEqual(output[stride + 4 + 3], 255, "通用转换默认不得清除标识区域")
     }
 
+    func testRegionFadeOutKeepsEarlierAnimationAndClearsOnlyItsPremultipliedPixels() throws {
+        let fade = DynamicThemeVideoProcessor.RegionFadeOut(
+            region: CGRect(x: -0.25, y: 0.25, width: 0.75, height: 0.5), startTime: 4, endTime: 5)
+        XCTAssertEqual(fade.opacity(at: 3), 1)
+        XCTAssertEqual(fade.opacity(at: 4), 1)
+        XCTAssertEqual(fade.opacity(at: 4.5), 0.5)
+        XCTAssertEqual(fade.opacity(at: 5), 0)
+        XCTAssertEqual(fade.opacity(at: 6), 0)
+        XCTAssertEqual(fade.opacity(at: .nan), 1)
+        var buffer: CVPixelBuffer?
+        XCTAssertEqual(CVPixelBufferCreate(nil, 8, 8, kCVPixelFormatType_32BGRA, nil, &buffer), kCVReturnSuccess)
+        let pixels = try XCTUnwrap(buffer)
+        CVPixelBufferLockBaseAddress(pixels, [])
+        let bytes = try XCTUnwrap(CVPixelBufferGetBaseAddress(pixels)).assumingMemoryBound(to: UInt8.self)
+        let stride = CVPixelBufferGetBytesPerRow(pixels)
+        for y in 0..<8 {
+            for x in 0..<8 {
+                let i = y * stride + x * 4
+                bytes[i] = 120; bytes[i + 1] = 80; bytes[i + 2] = 40; bytes[i + 3] = 200
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(pixels, [])
+        try DynamicThemeVideoProcessor.fadeOutRegions(in: pixels, at: 4, fades: [fade])
+        try DynamicThemeVideoProcessor.fadeOutRegions(in: pixels, at: 4.5, fades: [fade])
+        CVPixelBufferLockBaseAddress(pixels, .readOnly)
+        let inside = 2 * stride
+        XCTAssertEqual(Array(UnsafeBufferPointer(start: bytes + inside, count: 4)), [60, 40, 20, 100])
+        XCTAssertEqual(bytes[3], 200, "渐隐区域外的头发、身体和动画透明度保持原样")
+        XCTAssertEqual(bytes[2 * stride + 4 * 4 + 3], 200)
+        CVPixelBufferUnlockBaseAddress(pixels, .readOnly)
+        try DynamicThemeVideoProcessor.fadeOutRegions(in: pixels, at: 5, fades: [fade])
+        CVPixelBufferLockBaseAddress(pixels, .readOnly)
+        XCTAssertEqual(Array(UnsafeBufferPointer(start: bytes + inside, count: 4)), [0, 0, 0, 0])
+        XCTAssertEqual(bytes[3], 200)
+        CVPixelBufferUnlockBaseAddress(pixels, .readOnly)
+        let fades = DynamicThemeVideoProcessor.workbenchButterflyFadeOuts(duration: 121.0 / 24)
+        XCTAssertEqual(fades.count, 2)
+        XCTAssertEqual(fades[0].opacity(at: 114.0 / 24), 1, accuracy: 0.0001)
+        XCTAssertEqual(fades[0].opacity(at: 118.0 / 24), 0, accuracy: 0.0001)
+        XCTAssertTrue(DynamicThemeVideoProcessor.workbenchButterflyFadeOuts(duration: 0).isEmpty)
+    }
+
     @MainActor
     func testDynamicThemeAssetIsBundledSilentAndHasTransparentFrames() async throws {
         let url = try XCTUnwrap(DynamicThemeAsset.url, "人物主题必须内置，不依赖下载目录")
@@ -152,6 +194,18 @@ final class StrongReminderTests: XCTestCase {
                 XCTAssertEqual(bytes[511 * stride + 548 * 4 + 3], 0,
                                "头发与身体之间的原背景孔洞必须扣掉")
             }
+            if frames >= 118 {
+                var butterflyAlpha: UInt8 = 0
+                for region in [CGRect(x: 0, y: 360, width: 120, height: 215),
+                               CGRect(x: 638, y: 480, width: 66, height: 280)] {
+                    for y in Int(region.minY)..<Int(region.maxY) {
+                        for x in Int(region.minX)..<Int(region.maxX) {
+                            butterflyAlpha = max(butterflyAlpha, bytes[y * stride + x * 4 + 3])
+                        }
+                    }
+                }
+                XCTAssertEqual(butterflyAlpha, 0, "最后三帧必须清除两侧残缺蝴蝶，停止画面应干净")
+            }
             if frames == 120 {
                 XCTAssertEqual(bytes[516 * stride + 536 * 4 + 3], 0,
                                "人物移动后发丝孔洞仍必须透明")
@@ -177,7 +231,7 @@ final class StrongReminderTests: XCTestCase {
     }
 
     @MainActor
-    func testDynamicThemeUsesTransparentNonInteractiveWindowAndTracksWorkbench() throws {
+    func testDesktopPetUsesHalfAreaIndependentWindowWithoutTrackingWorkbench() throws {
         _ = NSApplication.shared
         let controller = DynamicThemeWindowController()
         let parent = NSWindow(contentRect: NSRect(x: 50, y: 50, width: 920, height: 720),
@@ -187,39 +241,51 @@ final class StrongReminderTests: XCTestCase {
         parent.makeKeyAndOrderFront(nil)
         controller.attach(to: parent)
         let theme = try XCTUnwrap(controller.themeWindow)
-        XCTAssertEqual(theme.styleMask, .borderless)
+        XCTAssertTrue(theme.styleMask.contains(.nonactivatingPanel))
+        XCTAssertFalse(theme.styleMask.contains(.titled))
+        XCTAssertEqual(theme.title, "桌宠")
         XCTAssertFalse(theme.canBecomeKey)
         XCTAssertFalse(theme.canBecomeMain)
         XCTAssertFalse(theme.isOpaque)
         XCTAssertEqual(theme.backgroundColor, .clear)
         XCTAssertFalse(theme.hasShadow)
-        XCTAssertTrue(theme.ignoresMouseEvents)
-        XCTAssertTrue(theme.parent === parent)
-        XCTAssertEqual(theme.frame.height, parent.frame.height)
+        XCTAssertFalse(theme.ignoresMouseEvents)
+        XCTAssertNil(theme.parent, "桌宠始终是独立窗口")
+        let scale = DynamicThemeWindowController.footprintScale
+        let oldWidth = min(440, max(360, (parent.screen?.visibleFrame.width ?? 1360) - 920))
+        XCTAssertEqual(theme.frame.width, (oldWidth * scale).rounded(), accuracy: 0.5)
+        XCTAssertEqual(theme.frame.width * theme.frame.height / (oldWidth * parent.frame.height), 0.5,
+                       accuracy: 0.002, "窗口点对齐后仍应约为原占用面积的一半")
+        XCTAssertEqual(theme.frame.height, (parent.frame.height * scale).rounded(), accuracy: 0.5)
         XCTAssertEqual(theme.frame.minY, parent.frame.minY)
         XCTAssertTrue(try XCTUnwrap(controller.player).isMuted)
         let view = try XCTUnwrap(theme.contentView as? DynamicThemePlayerView)
         XCTAssertFalse(view.isOpaque)
         XCTAssertFalse(view.playerLayer.isOpaque)
         XCTAssertEqual(view.playerLayer.videoGravity, .resizeAspect)
+        XCTAssertEqual(view.accessibilityRole(), .button)
+        XCTAssertEqual(view.accessibilityLabel(), "桌宠")
+        XCTAssertTrue(view.acceptsFirstMouse(for: nil))
         controller.attach(to: parent)
         XCTAssertTrue(controller.themeWindow === theme, "重复配置不得创建重复播放器/窗口")
+        let petFrame = theme.frame
         parent.setFrameOrigin(NSPoint(x: parent.frame.minX - 20, y: parent.frame.minY + 10))
-        XCTAssertEqual(theme.frame.minY, parent.frame.minY)
+        XCTAssertEqual(theme.frame, petFrame, "移动主面板不改变桌宠位置")
         parent.setContentSize(NSSize(width: 940, height: 760))
-        XCTAssertEqual(theme.frame.height, parent.frame.height)
+        XCTAssertEqual(theme.frame, petFrame, "缩放主面板不改变桌宠尺寸")
         parent.close()
         XCTAssertNil(controller.themeWindow)
         XCTAssertNil(controller.player)
     }
 
     @MainActor
-    func testReminderCoversDynamicThemeAndClosingReminderRestoresIt() throws {
+    func testReminderOpeningDetailsAndClosingDoNotAffectDesktopPet() async throws {
         _ = NSApplication.shared
         let (store, defaults, suite) = try makeStore(alertCoordinator: AlertSpy())
         let launcher = StrongReminderWindowLauncher(store: store)
         let controller = DynamicThemeWindowController()
-        let parent = NSWindow(contentRect: NSRect(x: 50, y: 50, width: 920, height: 720),
+        let screen = try XCTUnwrap(NSScreen.main).visibleFrame
+        let parent = NSWindow(contentRect: NSRect(x: screen.maxX - 940, y: screen.minY + 50, width: 920, height: 720),
                               styleMask: [.titled, .closable], backing: .buffered, defer: false)
         parent.isReleasedWhenClosed = false
         defer {
@@ -228,27 +294,41 @@ final class StrongReminderTests: XCTestCase {
         }
         parent.makeKeyAndOrderFront(nil)
         controller.attach(to: parent)
-        let theme = try XCTUnwrap(controller.themeWindow)
-        XCTAssertFalse(controller.isCoveredByReminder)
+        let theme = try XCTUnwrap(controller.themeWindow), player = try XCTUnwrap(controller.player)
+        for _ in 0..<30 {
+            if CMTimeGetSeconds(player.currentTime()) >= 0.3 { break }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        XCTAssertEqual(player.rate, 1)
+        let petFrame = theme.frame, item = player.currentItem
+        let positionBeforeReminder = CMTimeGetSeconds(player.currentTime())
+        func assertIndependentPet() {
+            XCTAssertTrue(theme.isVisible, "提醒面板开关不能隐藏桌宠")
+            XCTAssertNil(theme.parent)
+            XCTAssertEqual(theme.level, .floating)
+            XCTAssertEqual(theme.frame, petFrame, "提醒引起主窗口移动时，桌宠位置和尺寸不变")
+            XCTAssertTrue(controller.themeWindow === theme)
+            XCTAssertTrue(controller.player === player)
+            XCTAssertTrue(player.currentItem === item)
+            XCTAssertTrue(controller.isPlayingAnimation)
+            XCTAssertEqual(player.rate, 1, "提醒不能暂停或重启正在播放的桌宠")
+        }
         launcher.showWindow(attachedTo: parent)
         XCTAssertTrue(launcher.isShowing(attachedTo: parent))
-        XCTAssertTrue(controller.isCoveredByReminder)
-        XCTAssertFalse(theme.isVisible, "提醒必须完全覆盖人物，不能从面板边缘透出")
-        XCTAssertEqual(controller.player?.rate, 0, "被覆盖时停止解码播放")
-        XCTAssertEqual(theme.frame.minX, launcher.editorWindow?.frame.minX)
-        XCTAssertEqual(theme.frame.height, launcher.editorWindow?.frame.height)
+        assertIndependentPet()
+        let id = store.add()
+        launcher.detailsSession.select(try XCTUnwrap(store.item(id: id)))
+        launcher.showWindow(attachedTo: parent)
+        assertIndependentPet()
+        launcher.detailsSession.close()
+        launcher.showWindow(attachedTo: parent)
+        assertIndependentPet()
         launcher.closeWindow()
-        XCTAssertFalse(controller.isCoveredByReminder)
-        XCTAssertTrue(controller.themeWindow === theme, "关闭提醒只恢复原主题，不重建")
-        XCTAssertTrue(theme.isVisible, "关闭提醒立刻恢复人物窗口")
-        XCTAssertTrue(theme.parent === parent, "隐藏再恢复后必须重新吸附主窗口")
         XCTAssertFalse(launcher.isShowing(attachedTo: parent))
-        let otherParent = NSWindow(contentRect: .zero, styleMask: [], backing: .buffered, defer: false)
-        otherParent.isReleasedWhenClosed = false
-        NotificationCenter.default.post(name: .strongReminderVisibilityChanged, object: otherParent,
-                                        userInfo: ["isVisible": true])
-        XCTAssertFalse(controller.isCoveredByReminder, "其他工作台的提醒不得影响当前主题")
-        otherParent.close()
+        assertIndependentPet()
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertGreaterThan(CMTimeGetSeconds(player.currentTime()), positionBeforeReminder,
+                             "提醒切换期间动画应持续向前播放，不 seek 回起点")
         launcher.showWindow(attachedTo: parent)
         parent.close()
         XCTAssertNil(controller.player)
@@ -257,7 +337,34 @@ final class StrongReminderTests: XCTestCase {
     }
 
     @MainActor
-    func testOpeningWorkbenchAutomaticallyShowsLoopingThemeWithoutOpeningReminder() async throws {
+    func testDesktopPetAttachesWhileReminderAlreadyOpenWithoutHidingOrPausing() async throws {
+        _ = NSApplication.shared
+        let parent = NSWindow(contentRect: NSRect(x: 80, y: 80, width: 920, height: 720),
+                              styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        parent.isReleasedWhenClosed = false
+        let launcher = StrongReminderWindowLauncher.shared
+        let controller = DynamicThemeWindowController()
+        defer { controller.close(); launcher.closeWindow(); parent.close() }
+        parent.makeKeyAndOrderFront(nil)
+        launcher.showWindow(attachedTo: parent)
+        controller.attach(to: parent)
+        let theme = try XCTUnwrap(controller.themeWindow), player = try XCTUnwrap(controller.player)
+        XCTAssertTrue(theme.isVisible, "即使提醒先打开，桌宠也应独立展示")
+        XCTAssertNil(theme.parent)
+        for _ in 0..<30 {
+            if CMTimeGetSeconds(player.currentTime()) >= 0.1 { break }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        XCTAssertEqual(player.rate, 1, "首次动画不受已有提醒状态影响")
+        let petFrame = theme.frame
+        launcher.closeWindow()
+        XCTAssertTrue(theme.isVisible)
+        XCTAssertEqual(theme.frame, petFrame)
+        XCTAssertEqual(player.rate, 1)
+    }
+
+    @MainActor
+    func testDesktopPetPlaysOnceStaysWhenMinimizedAndDoubleClickWakesWorkbenchAndReplays() async throws {
         _ = NSApplication.shared
         let host = NSHostingController(rootView: WorkbenchView())
         let parent = NSWindow(contentViewController: host)
@@ -268,11 +375,11 @@ final class StrongReminderTests: XCTestCase {
         NSApplication.shared.activate(ignoringOtherApps: true)
         var theme: NSWindow?
         for _ in 0..<30 {
-            theme = parent.childWindows?.first { $0.title == "动态主题" }
+            theme = NSApplication.shared.windows.first { $0.title == "桌宠" && $0.isVisible }
             if theme != nil { break }
             try await Task.sleep(for: .milliseconds(100))
         }
-        let window = try XCTUnwrap(theme, "打开工作台就必须创建主题，不需要点击使用")
+        let window = try XCTUnwrap(theme, "打开工作台就必须创建桌宠，不需要点击使用")
         XCTAssertTrue(window.isVisible)
         XCTAssertFalse(StrongReminderWindowLauncher.shared.isShowing(attachedTo: parent))
         let view = try XCTUnwrap(window.contentView as? DynamicThemePlayerView)
@@ -285,22 +392,277 @@ final class StrongReminderTests: XCTestCase {
         XCTAssertEqual(player.rate, 1)
         let firstItem = player.currentItem
         try await Task.sleep(for: .seconds(6))
-        XCTAssertEqual(player.rate, 1, "超过原片时长后仍应循环播放")
-        XCTAssertNotNil(player.currentItem)
-        XCTAssertFalse(player.currentItem === firstItem, "应循环到下一个视频实例")
+        XCTAssertEqual(player.rate, 0, "首次动画播完停止，不得自动循环")
+        XCTAssertTrue(player.currentItem === firstItem, "单次播放保留原视频实例和最后一帧")
+        let stoppedTime = player.currentTime()
+        XCTAssertGreaterThan(CMTimeGetSeconds(stoppedTime), 4.8)
+        let petFrame = window.frame
         parent.miniaturize(nil)
-        try await Task.sleep(for: .milliseconds(300))
-        XCTAssertFalse(window.isVisible)
-        XCTAssertEqual(player.rate, 0)
-        parent.deminiaturize(nil)
-        parent.makeKeyAndOrderFront(nil)
-        try await Task.sleep(for: .milliseconds(300))
+        try await Task.sleep(for: .milliseconds(400))
+        XCTAssertTrue(parent.isMiniaturized)
+        XCTAssertTrue(window.isVisible, "主面板最小化后桌宠仍在桌面")
+        XCTAssertNil(window.parent, "最小化时必须独立于主窗口，不能跟着隐藏")
+        XCTAssertEqual(window.level, .floating)
+        XCTAssertEqual(window.frame, petFrame, "最小化保留桌宠最后的桌面位置与大小")
+        XCTAssertTrue(window.collectionBehavior.contains(.canJoinAllSpaces))
+        XCTAssertEqual(player.rate, 0, "最小化不能重新启动已结束的动画")
+        XCTAssertEqual(player.currentTime(), stoppedTime)
+        let event = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDown,
+            location: CGPoint(x: window.frame.width / 2, y: window.frame.height / 2),
+            modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil,
+            eventNumber: 0, clickCount: 2, pressure: 1))
+        view.mouseDown(with: event)
+        XCTAssertTrue(parent.isMiniaturized, "按下不能先唤醒，必须等松开确定不是拖动")
+        view.mouseUp(with: try petMouseEvent(window, type: .leftMouseUp, clickCount: 2))
+        for _ in 0..<40 {
+            if !parent.isMiniaturized && player.rate == 1 { break }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        XCTAssertFalse(parent.isMiniaturized, "双击桌宠必须唤醒最小化的主面板")
+        XCTAssertTrue(parent.isVisible)
+        // The XCTest host may not own foreground activation; key status is only authoritative when active.
+        if NSApplication.shared.isActive { XCTAssertTrue(parent.isKeyWindow) }
+        XCTAssertFalse(window.canBecomeKey, "桌宠不能抢占工作台焦点")
         XCTAssertTrue(window.isVisible)
-        XCTAssertTrue(window.parent === parent)
+        XCTAssertNil(window.parent, "恢复主面板也不重新吸附桌宠")
+        XCTAssertEqual(window.level, .floating)
+        XCTAssertEqual(player.rate, 1, "点击从头播放一次动画")
+        XCTAssertLessThan(CMTimeGetSeconds(player.currentTime()), 1)
+        let item = try XCTUnwrap(player.currentItem)
+        await Task.detached {
+            NotificationCenter.default.post(name: .AVPlayerItemDidPlayToEndTime, object: item)
+        }.value
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(player.rate, 1, "后台迟到的上一轮结束通知不能暂停新的点击播放")
+        try await Task.sleep(for: .seconds(6))
+        XCTAssertEqual(player.rate, 0, "点击触发的动画也只能播放一次")
+        XCTAssertTrue(view.accessibilityPerformPress(), "辅助功能点击也可触发动画")
+        for _ in 0..<30 {
+            if player.rate == 1 { break }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        XCTAssertEqual(player.rate, 1)
+        try await Task.sleep(for: .milliseconds(500))
+        XCTAssertTrue(view.accessibilityPerformPress(), "播放期间再次点击应重播而不是排队循环")
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertLessThan(CMTimeGetSeconds(player.currentTime()), 0.7)
+        parent.miniaturize(nil)
+        try await Task.sleep(for: .milliseconds(400))
+        XCTAssertTrue(window.isVisible, "播放中最小化也应保留桌宠")
+        XCTAssertNil(window.parent)
+        XCTAssertEqual(player.rate, 1, "最小化不打断本次动画，也不产生新循环")
         parent.close()
         XCTAssertFalse(window.isVisible)
         XCTAssertEqual(player.rate, 0)
         XCTAssertNil(view.playerLayer.player)
+    }
+
+    @MainActor
+    func testDesktopPetCompletedAnimationDoesNotRestartAfterReminderOrWindowChanges() async throws {
+        _ = NSApplication.shared
+        let (store, defaults, suite) = try makeStore(alertCoordinator: AlertSpy())
+        let launcher = StrongReminderWindowLauncher(store: store)
+        let controller = DynamicThemeWindowController()
+        let parent = NSWindow(contentRect: NSRect(x: 80, y: 80, width: 920, height: 720),
+                              styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
+        parent.isReleasedWhenClosed = false
+        defer {
+            controller.close(); launcher.closeWindow(); parent.close(); store.stop()
+            defaults.removePersistentDomain(forName: suite)
+        }
+        parent.makeKeyAndOrderFront(nil)
+        controller.attach(to: parent)
+        let window = try XCTUnwrap(controller.themeWindow), player = try XCTUnwrap(controller.player)
+        try await Task.sleep(for: .seconds(7))
+        XCTAssertFalse(controller.isPlayingAnimation)
+        XCTAssertEqual(player.rate, 0)
+        let stoppedFrame = window.frame, stoppedTime = player.currentTime()
+        launcher.showWindow(attachedTo: parent)
+        XCTAssertTrue(window.isVisible, "提醒打开不能隐藏桌宠")
+        XCTAssertEqual(window.frame, stoppedFrame)
+        XCTAssertEqual(player.currentTime(), stoppedTime)
+        launcher.closeWindow()
+        XCTAssertTrue(window.isVisible)
+        XCTAssertEqual(window.frame, stoppedFrame)
+        XCTAssertEqual(player.currentTime(), stoppedTime)
+        XCTAssertEqual(player.rate, 0, "提醒关闭不能重播已结束的桌宠动画")
+        parent.setFrameOrigin(NSPoint(x: parent.frame.minX - 10, y: parent.frame.minY + 10))
+        XCTAssertEqual(player.rate, 0, "移动、缩放、重新获取焦点不能触发自动播放")
+        launcher.showWindow(attachedTo: parent)
+        parent.miniaturize(nil)
+        try await Task.sleep(for: .milliseconds(400))
+        XCTAssertTrue(window.isVisible, "主面板最小化后，即使提醒此前打开，桌宠也应独立显示")
+        XCTAssertNil(window.parent)
+        XCTAssertEqual(player.rate, 0)
+        launcher.closeWindow()
+        parent.deminiaturize(nil)
+        parent.makeKeyAndOrderFront(nil)
+        try await Task.sleep(for: .milliseconds(400))
+        XCTAssertTrue(window.isVisible)
+        XCTAssertNil(window.parent, "恢复主面板也不重新吸附桌宠")
+        XCTAssertEqual(player.rate, 0, "系统恢复主窗口不能被当成桌宠点击")
+    }
+
+    @MainActor
+    private func petMouseEvent(_ window: NSWindow, type: NSEvent.EventType, screenPoint: NSPoint? = nil,
+                               clickCount: Int = 1) throws -> NSEvent {
+        let point = screenPoint.map { window.convertPoint(fromScreen: $0) }
+            ?? NSPoint(x: window.frame.width / 2, y: window.frame.height / 2)
+        return try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: 0,
+            windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: clickCount, pressure: 1))
+    }
+
+    @MainActor
+    func testDesktopPetDragBoundsChooseNearestScreenAndFitSmallerDisplays() {
+        let left = NSRect(x: -1200, y: 0, width: 1200, height: 900)
+        let right = NSRect(x: 0, y: 0, width: 1600, height: 1200)
+        let offscreen = NSRect(x: 1800, y: 100, width: 300, height: 500)
+        let constrained = DynamicThemeWindowController.constrainedDesktopFrame(offscreen, visibleFrames: [left, right])
+        XCTAssertEqual(constrained.origin, NSPoint(x: 1300, y: 100), "越界拖动选择邻近屏幕，不跳回另一块屏幕")
+        XCTAssertEqual(constrained, DynamicThemeWindowController.constrainedDesktopFrame(offscreen, visibleFrames: [right, left]),
+                       "选屏不受 NSScreen 数组顺序影响")
+        let tall = NSRect(x: -1000, y: 80, width: 400, height: 1100)
+        let fitted = DynamicThemeWindowController.constrainedDesktopFrame(tall, visibleFrames: [left, right])
+        XCTAssertTrue(left.contains(fitted), "拖到更小屏幕或移除大屏后窗口仍完全可见")
+        XCTAssertEqual(fitted.height, 900)
+        XCTAssertEqual(fitted.width / fitted.height, tall.width / tall.height, accuracy: 0.002)
+        XCTAssertEqual(DynamicThemeWindowController.constrainedDesktopFrame(offscreen, visibleFrames: []), offscreen)
+        let crossing = NSRect(x: -50, y: 200, width: 300, height: 500)
+        XCTAssertEqual(DynamicThemeWindowController.constrainedDesktopFrame(crossing, visibleFrames: [left, right]).minX, 0,
+                       "跨屏以窗口中心所在屏幕约束")
+    }
+
+    @MainActor
+    func testDesktopPetDistinguishesClickDoubleClickAndDragOnMouseRelease() throws {
+        _ = NSApplication.shared
+        let view = DynamicThemePlayerView(player: AVPlayer())
+        let window = NSWindow(contentRect: NSRect(x: 100, y: 100, width: 200, height: 200),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = view
+        defer { window.close() }
+        var plays = 0, activations = 0, moves: [NSPoint] = []
+        view.onPlay = { plays += 1 }
+        view.onActivate = { activations += 1 }
+        view.onMove = { moves.append($0); window.setFrameOrigin($0) }
+        let start = NSPoint(x: window.frame.midX, y: window.frame.midY)
+        view.mouseDown(with: try petMouseEvent(window, type: .leftMouseDown, screenPoint: start))
+        XCTAssertEqual(plays, 0, "按住鼠标不应立即触发播放")
+        view.mouseDragged(with: try petMouseEvent(window, type: .leftMouseDragged,
+            screenPoint: NSPoint(x: start.x + 1, y: start.y + 1)))
+        XCTAssertTrue(moves.isEmpty, "轻微鼠标抖动不应被误判为拖动")
+        view.mouseUp(with: try petMouseEvent(window, type: .leftMouseUp))
+        XCTAssertEqual(plays, 1)
+        XCTAssertEqual(activations, 0, "单击不得唤醒")
+        view.mouseDown(with: try petMouseEvent(window, type: .leftMouseDown, clickCount: 2))
+        view.mouseUp(with: try petMouseEvent(window, type: .leftMouseUp, clickCount: 2))
+        XCTAssertEqual(activations, 1)
+        XCTAssertEqual(plays, 1, "双击只走激活路径，不再额外触发单击")
+        let origin = window.frame.origin
+        view.mouseDown(with: try petMouseEvent(window, type: .leftMouseDown, screenPoint: start, clickCount: 2))
+        view.mouseDragged(with: try petMouseEvent(window, type: .leftMouseDragged,
+            screenPoint: NSPoint(x: start.x + 20, y: start.y + 15), clickCount: 2))
+        view.mouseDragged(with: try petMouseEvent(window, type: .leftMouseDragged,
+            screenPoint: NSPoint(x: start.x + 40, y: start.y + 25), clickCount: 2))
+        view.mouseUp(with: try petMouseEvent(window, type: .leftMouseUp, clickCount: 2))
+        XCTAssertEqual(window.frame.origin, NSPoint(x: origin.x + 40, y: origin.y + 25),
+                       "多次移动按全局坐标计算，不因窗口已移动而跳跃")
+        XCTAssertEqual(moves.count, 2)
+        XCTAssertEqual(plays, 1)
+        XCTAssertEqual(activations, 1, "双击第二次按下后拖动也不能误唤醒")
+        view.mouseDown(with: try petMouseEvent(window, type: .leftMouseDown))
+        window.contentView = nil
+        view.mouseUp(with: try petMouseEvent(window, type: .leftMouseUp))
+        XCTAssertEqual(plays, 1, "视图拆除后遗留鼠标松开不得触发动作")
+    }
+
+    @MainActor
+    func testDraggedDesktopPetKeepsPositionAcrossWorkbenchRestoreResizeAndReminders() async throws {
+        _ = NSApplication.shared
+        let controller = DynamicThemeWindowController()
+        let (store, defaults, suite) = try makeStore(alertCoordinator: AlertSpy())
+        let launcher = StrongReminderWindowLauncher(store: store)
+        let parent = NSWindow(contentRect: NSRect(x: 80, y: 80, width: 920, height: 720),
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+        parent.isReleasedWhenClosed = false
+        defer {
+            controller.close(); launcher.closeWindow(); parent.close(); store.stop()
+            defaults.removePersistentDomain(forName: suite)
+        }
+        parent.makeKeyAndOrderFront(nil)
+        controller.attach(to: parent)
+        let window = try XCTUnwrap(controller.themeWindow), player = try XCTUnwrap(controller.player)
+        let view = try XCTUnwrap(window.contentView as? DynamicThemePlayerView)
+        try await Task.sleep(for: .seconds(7))
+        XCTAssertEqual(player.rate, 0)
+        let parentFrame = parent.frame
+        let screen = try XCTUnwrap(window.screen ?? NSScreen.main).visibleFrame
+        let originalFrame = window.frame
+        let target = NSPoint(x: screen.minX + 40, y: screen.minY + 60)
+        let start = NSPoint(x: window.frame.midX, y: window.frame.midY)
+        let end = NSPoint(x: start.x + target.x - originalFrame.minX, y: start.y + target.y - originalFrame.minY)
+        view.mouseDown(with: try petMouseEvent(window, type: .leftMouseDown, screenPoint: start))
+        view.mouseDragged(with: try petMouseEvent(window, type: .leftMouseDragged, screenPoint: end))
+        view.mouseUp(with: try petMouseEvent(window, type: .leftMouseUp, screenPoint: end))
+        XCTAssertEqual(window.frame.origin, target)
+        XCTAssertEqual(window.frame.size, originalFrame.size)
+        XCTAssertEqual(parent.frame, parentFrame, "拖动子窗口必须只移动桌宠，不带动主面板")
+        XCTAssertEqual(player.rate, 0, "拖动不得重播已结束的动画")
+        XCTAssertNil(window.parent)
+        parent.miniaturize(nil)
+        try await Task.sleep(for: .milliseconds(400))
+        XCTAssertTrue(parent.isMiniaturized)
+        XCTAssertTrue(window.isVisible)
+        XCTAssertEqual(window.frame.origin, target, "拖动后最小化仍保留位置")
+        let minimizedStart = NSPoint(x: window.frame.midX, y: window.frame.midY)
+        let minimizedEnd = NSPoint(x: minimizedStart.x + 20, y: minimizedStart.y + 20)
+        view.mouseDown(with: try petMouseEvent(window, type: .leftMouseDown, screenPoint: minimizedStart))
+        view.mouseDragged(with: try petMouseEvent(window, type: .leftMouseDragged, screenPoint: minimizedEnd))
+        view.mouseUp(with: try petMouseEvent(window, type: .leftMouseUp, screenPoint: minimizedEnd))
+        let movedTarget = NSPoint(x: target.x + 20, y: target.y + 20)
+        XCTAssertEqual(window.frame.origin, movedTarget)
+        XCTAssertTrue(parent.isMiniaturized, "最小化时拖动不能唤醒主面板")
+        XCTAssertEqual(player.rate, 0)
+        view.mouseDown(with: try petMouseEvent(window, type: .leftMouseDown))
+        view.mouseUp(with: try petMouseEvent(window, type: .leftMouseUp))
+        for _ in 0..<30 {
+            if player.rate == 1 { break }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        XCTAssertEqual(player.rate, 1, "单击仍仅播放一次")
+        XCTAssertTrue(parent.isMiniaturized, "单击播放不能恢复最小化窗口")
+        view.mouseDown(with: try petMouseEvent(window, type: .leftMouseDown, clickCount: 2))
+        view.mouseUp(with: try petMouseEvent(window, type: .leftMouseUp, clickCount: 2))
+        try await Task.sleep(for: .milliseconds(500))
+        XCTAssertFalse(parent.isMiniaturized)
+        XCTAssertEqual(window.frame.origin, movedTarget, "双击唤醒不能把桌宠吸附回原位")
+        XCTAssertNil(window.parent, "拖动后不再作为跟随主窗口的子窗口")
+        parent.setFrameOrigin(NSPoint(x: parent.frame.minX + 20, y: parent.frame.minY + 20))
+        parent.setContentSize(NSSize(width: 940, height: 760))
+        XCTAssertEqual(window.frame.origin, movedTarget, "移动/缩放主面板不改变桌宠自主位置")
+        XCTAssertEqual(window.frame.size, originalFrame.size)
+        let frameBeforeReminder = window.frame, rateBeforeReminder = player.rate
+        launcher.showWindow(attachedTo: parent)
+        XCTAssertTrue(window.isVisible, "提醒与拖动后的桌宠独立显示")
+        XCTAssertEqual(window.frame, frameBeforeReminder)
+        XCTAssertEqual(player.rate, rateBeforeReminder)
+        launcher.closeWindow()
+        XCTAssertTrue(window.isVisible)
+        XCTAssertEqual(window.frame, frameBeforeReminder)
+        XCTAssertEqual(player.rate, rateBeforeReminder)
+        XCTAssertEqual(window.frame.origin, movedTarget, "提醒开关不改变拖动位置")
+        let outside = NSPoint(x: screen.maxX + 10_000, y: screen.maxY + 10_000)
+        let dragStart = NSPoint(x: window.frame.midX, y: window.frame.midY)
+        view.mouseDown(with: try petMouseEvent(window, type: .leftMouseDown, screenPoint: dragStart))
+        view.mouseDragged(with: try petMouseEvent(window, type: .leftMouseDragged, screenPoint: outside))
+        view.mouseUp(with: try petMouseEvent(window, type: .leftMouseUp, screenPoint: outside))
+        XCTAssertTrue(NSScreen.screens.contains { $0.visibleFrame.contains(window.frame) },
+                      "拖到屏幕边缘时应约束可见范围，不能丢失桌宠")
+        parent.close()
+        XCTAssertFalse(window.isVisible)
+        XCTAssertNil(view.onActivate)
+        XCTAssertNil(view.onPlay)
+        XCTAssertNil(view.onMove)
     }
 
     @MainActor
