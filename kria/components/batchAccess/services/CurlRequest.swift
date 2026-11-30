@@ -126,7 +126,9 @@ struct CurlRequest: Equatable, Codable, Sendable {
     }
 
     var arguments: [String] {
-        var result = ["--url", url]
+        // curl only skips its default config when --disable is the first argument.
+        let disablesConfig = extraArguments.first == "--disable"
+        var result = disablesConfig ? ["--disable", "--url", url] : ["--url", url]
         let inferredMethod = bodyMode == .none ? "GET" : "POST"
         if method.uppercased() == "HEAD" {
             result.append("--head")
@@ -154,7 +156,7 @@ struct CurlRequest: Equatable, Codable, Sendable {
         if followsRedirects { result.append("--location") }
         if compressed { result.append("--compressed") }
         if allowsInsecureTLS { result.append("--insecure") }
-        result += extraArguments
+        result += disablesConfig ? Array(extraArguments.dropFirst()) : extraArguments
         return result
     }
 
@@ -164,7 +166,7 @@ struct CurlRequest: Equatable, Codable, Sendable {
         var index = 0
         while index < args.count {
             let option = args[index]
-            if index + 1 < args.count && !["--head", "--location", "--compressed", "--insecure", "--fail", "--fail-with-body", "--http1.1", "--http2", "--http2-prior-knowledge", "--globoff", "--path-as-is"].contains(option) {
+            if index + 1 < args.count && !["--disable", "--head", "--location", "--compressed", "--insecure", "--fail", "--fail-with-body", "--http1.1", "--http2", "--http2-prior-knowledge", "--globoff", "--path-as-is"].contains(option) {
                 lines.append("  \(option) \(Self.quote(args[index + 1]))")
                 index += 2
             } else {
@@ -219,13 +221,17 @@ enum CurlRequestParser {
                 if aliases[short] != nil {
                     option = short
                     inlineValue = String(token.dropFirst(2))
-                } else if token.dropFirst().allSatisfy({ "sSvLikIg".contains($0) }) {
+                } else if token.dropFirst().allSatisfy({ "sSvLikIgq".contains($0) }) {
                     for flag in token.dropFirst() {
                         switch flag {
                         case "L": request.followsRedirects = true
                         case "k": request.allowsInsecureTLS = true
                         case "I": head = true
                         case "g": request.extraArguments.append("--globoff")
+                        case "q":
+                            if request.extraArguments.first != "--disable" {
+                                request.extraArguments.insert("--disable", at: 0)
+                            }
                         default: break
                         }
                     }
@@ -240,7 +246,7 @@ enum CurlRequestParser {
                 index += 1
                 return result
             }
-            let noValueOptions: Set<String> = ["-G", "--get", "-I", "--head", "-L", "--location", "--compressed", "-k", "--insecure", "-g", "-s", "-S", "-v", "-i", "--silent", "--show-error", "--verbose", "--include", "--no-progress-meter"]
+            let noValueOptions = Set(["-G", "--get", "-I", "--head", "-L", "--location", "--compressed", "-k", "--insecure", "-g", "-s", "-S", "-v", "-i", "--silent", "--show-error", "--verbose", "--include", "--no-progress-meter", "-q", "--disable"]).union(flags)
             if inlineValue != nil, noValueOptions.contains(option) {
                 throw CurlParseError.message("\(option) 不接受附加值")
             }
@@ -313,6 +319,10 @@ enum CurlRequestParser {
             case "--compressed": request.compressed = true
             case "-k", "--insecure": request.allowsInsecureTLS = true
             case "-g": request.extraArguments.append("--globoff")
+            case "-q", "--disable":
+                if request.extraArguments.first != "--disable" {
+                    request.extraArguments.insert("--disable", at: 0)
+                }
             case "-s", "-S", "-v", "-i", "--silent", "--show-error", "--verbose", "--include", "--no-progress-meter": break
             default:
                 if flags.contains(option), inlineValue == nil {
@@ -431,6 +441,88 @@ struct BatchAccessRecord: Identifiable, Sendable {
     var isFailure = false
     var duration: TimeInterval = 0
     var byteCount = 0
+    var responseSummary: String?
+
+    var resultPreview: String {
+        finishedAt == nil ? "请求中…" : (responseSummary ?? BatchResponseSummary.text(result))
+    }
+}
+
+// A display-only summary. Never alter the original response used for details or copying.
+enum BatchResponseSummary {
+    private static let maximumLength = 180
+
+    static func text(_ response: String) -> String {
+        guard !response.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return "（无响应体）" }
+        guard let document = JSONResponseDocument.parse(response) else { return singleLine(response) }
+        guard document.root.kind == .object else { return singleLine(value(document.root)) }
+        let fields = document.root.children
+        func field(_ names: [String]) -> JSONResponseNode? {
+            for name in names {
+                if let node = fields.first(where: { decodedString($0.key ?? "") == name }),
+                   node.kind != .null, !value(node).isEmpty {
+                    return node
+                }
+            }
+            return nil
+        }
+        var parts: [String] = []
+        var included: Set<Int> = []
+        if let code = field(["code", "statusCode", "status_code", "errno", "status", "success"]) {
+            parts.append("\(decodedString(code.key ?? ""))=\(value(code))")
+            included.insert(code.id)
+        }
+        if let message = field(["msg", "message", "errMsg", "errorMessage", "error_message", "error", "description"]) {
+            parts.append(value(message))
+            included.insert(message.id)
+        }
+        if let data = field(["data", "result"]) {
+            parts.append("\(decodedString(data.key ?? "")): \(value(data))")
+            included.insert(data.id)
+        }
+        if parts.isEmpty {
+            parts = fields.prefix(3).map { "\(decodedString($0.key ?? ""))=\(value($0))" }
+        } else if included.count < fields.count {
+            parts.append("…")
+        }
+        return singleLine(parts.isEmpty ? "{}" : parts.joined(separator: " · "))
+    }
+
+    private static func value(_ node: JSONResponseNode, depth: Int = 0) -> String {
+        switch node.kind {
+        case .string: return singleLine(decodedString(node.rawValue))
+        case .number, .bool, .null: return singleLine(node.rawValue)
+        case .array: return node.children.isEmpty ? "[]" : "[\(node.children.count) 项]"
+        case .object:
+            guard !node.children.isEmpty else { return "{}" }
+            guard depth < 1 else { return "{\(node.children.count) 个字段}" }
+            var parts = node.children.prefix(2).map {
+                "\(decodedString($0.key ?? ""))=\(value($0, depth: depth + 1))"
+            }
+            if node.children.count > 2 { parts.append("…") }
+            return parts.joined(separator: ", ")
+        }
+    }
+
+    private static func decodedString(_ json: String) -> String {
+        (try? JSONDecoder().decode(String.self, from: Data(json.utf8))) ?? json
+    }
+
+    private static func singleLine(_ text: String) -> String {
+        // Stop early so large non-JSON responses never produce a large temporary preview.
+        var result = ""
+        var pendingSpace = false
+        for character in text {
+            if character.isWhitespace {
+                pendingSpace = !result.isEmpty
+                continue
+            }
+            if pendingSpace { result.append(" "); pendingSpace = false }
+            result.append(character)
+            if result.count > maximumLength { return String(result.prefix(maximumLength - 1)) + "…" }
+        }
+        return result
+    }
 }
 
 enum BatchDispatchMode: String, CaseIterable, Identifiable {

@@ -1,0 +1,1379 @@
+import AppKit
+import AVFoundation
+import Foundation
+import SwiftUI
+import XCTest
+@testable import kria
+
+final class StrongReminderTests: XCTestCase {
+    func testColorKeyRemovesBackgroundNoiseButKeepsBlueButterfliesAndDarkHair() {
+        let key = DynamicThemeVideoProcessor.BackgroundColor(red: 65.0 / 255, green: 109.0 / 255, blue: 115.0 / 255)
+        func alpha(_ r: Double, _ g: Double, _ b: Double) -> Double {
+            DynamicThemeVideoProcessor.opacity(red: r, green: g, blue: b, background: key)
+        }
+        XCTAssertEqual(alpha(key.red, key.green, key.blue), 0)
+        XCTAssertEqual(alpha(key.red + 0.015, key.green - 0.012, key.blue + 0.01), 0,
+                       "压缩噪声不能留下背景色斑")
+        XCTAssertEqual(alpha(0.25, 0.65, 0.95), 1, "相似蓝色色相的蝴蝶不能一起被扣掉")
+        XCTAssertEqual(alpha(0.85, 0.7, 0.25), 1, "独立动画不依赖人物实例识别")
+        XCTAssertEqual(alpha(0.04, 0.03, 0.04), 1, "深色发丝应保留")
+        XCTAssertEqual(alpha(0.85, 0.68, 0.60), 1, "肤色应保留")
+        let partial = alpha(key.red, key.green + 0.10, key.blue)
+        XCTAssertGreaterThan(partial, 0)
+        XCTAssertLessThan(partial, 1, "边缘使用连续透明度，不是硬切边")
+    }
+
+    func testColorKeyClearsEnclosedHairGapsAndUnmixesScreenColorAtEdges() throws {
+        func buffer() throws -> CVPixelBuffer {
+            var result: CVPixelBuffer?
+            XCTAssertEqual(CVPixelBufferCreate(nil, 8, 8, kCVPixelFormatType_32BGRA, nil, &result), kCVReturnSuccess)
+            return try XCTUnwrap(result)
+        }
+        let source = try buffer(), destination = try buffer()
+        let key = DynamicThemeVideoProcessor.BackgroundColor(red: 65.0 / 255, green: 109.0 / 255, blue: 115.0 / 255)
+        CVPixelBufferLockBaseAddress(source, [])
+        let bytes = try XCTUnwrap(CVPixelBufferGetBaseAddress(source)).assumingMemoryBound(to: UInt8.self)
+        let stride = CVPixelBufferGetBytesPerRow(source)
+        for y in 0..<8 {
+            for x in 0..<8 {
+                let i = y * stride + x * 4
+                let hole = x == 3 && y == 3
+                bytes[i] = hole ? 115 : 10
+                bytes[i + 1] = hole ? 109 : 8
+                bytes[i + 2] = hole ? 65 : 10
+                bytes[i + 3] = 255
+            }
+        }
+        // A tiny blue butterfly detached from any person still survives.
+        bytes[0] = 242; bytes[1] = 166; bytes[2] = 64
+        // Mixed edge adjacent to the key color, with fractional opacity.
+        bytes[4] = 115; bytes[5] = 135; bytes[6] = 65
+        CVPixelBufferUnlockBaseAddress(source, [])
+        try DynamicThemeVideoProcessor.removeBackground(from: source, to: destination, background: key)
+        CVPixelBufferLockBaseAddress(destination, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(destination, .readOnly) }
+        let output = try XCTUnwrap(CVPixelBufferGetBaseAddress(destination)).assumingMemoryBound(to: UInt8.self)
+        let outStride = CVPixelBufferGetBytesPerRow(destination)
+        XCTAssertEqual(output[3], 255, "蝴蝶不依赖连通性或人物轮廓")
+        XCTAssertEqual(output[outStride * 3 + 3 * 4 + 3], 0, "被头发包围的背景孔洞也必须完全透明")
+        XCTAssertEqual(output[outStride * 4 + 4 * 4 + 3], 255, "孔洞旁的发丝保持不透明")
+        let edgeAlpha = DynamicThemeVideoProcessor.opacity(red: 65.0 / 255, green: 135.0 / 255,
+                                                          blue: 115.0 / 255, background: key)
+        XCTAssertGreaterThan(edgeAlpha, 0)
+        XCTAssertLessThan(edgeAlpha, 1)
+        XCTAssertEqual(Double(output[7]) / 255, edgeAlpha, accuracy: 1.0 / 255)
+        XCTAssertEqual(Double(output[4]) / 255, key.blue * edgeAlpha, accuracy: 1.0 / 255,
+                       "边缘必须减去原背景分量，而非保留脏 RGB")
+        for channel in 4..<7 { XCTAssertLessThanOrEqual(output[channel], output[7], "输出为预乘 alpha") }
+    }
+
+    func testColorKeyOnlyClearsExplicitLabelRegionWithoutCroppingFrame() throws {
+        func buffer() throws -> CVPixelBuffer {
+            var result: CVPixelBuffer?
+            XCTAssertEqual(CVPixelBufferCreate(nil, 8, 8, kCVPixelFormatType_32BGRA, nil, &result), kCVReturnSuccess)
+            return try XCTUnwrap(result)
+        }
+        let source = try buffer(), destination = try buffer()
+        CVPixelBufferLockBaseAddress(source, [])
+        let input = try XCTUnwrap(CVPixelBufferGetBaseAddress(source)).assumingMemoryBound(to: UInt8.self)
+        let sourceStride = CVPixelBufferGetBytesPerRow(source)
+        for y in 0..<8 {
+            for x in 0..<8 {
+                let i = y * sourceStride + x * 4
+                input[i] = 242; input[i + 1] = 166; input[i + 2] = 64; input[i + 3] = 255
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(source, [])
+        let key = DynamicThemeVideoProcessor.BackgroundColor(red: 65.0 / 255, green: 109.0 / 255, blue: 115.0 / 255)
+        try DynamicThemeVideoProcessor.removeBackground(from: source, to: destination, background: key,
+            transparentRegions: [CGRect(x: 1.0 / 8, y: 1.0 / 8, width: 2.0 / 8, height: 2.0 / 8)])
+        CVPixelBufferLockBaseAddress(destination, .readOnly)
+        let output = try XCTUnwrap(CVPixelBufferGetBaseAddress(destination)).assumingMemoryBound(to: UInt8.self)
+        let stride = CVPixelBufferGetBytesPerRow(destination)
+        for y in 0..<8 {
+            for x in 0..<8 {
+                let i = y * stride + x * 4
+                if (1..<3).contains(x) && (1..<3).contains(y) {
+                    for channel in 0..<4 { XCTAssertEqual(output[i + channel], 0) }
+                } else {
+                    XCTAssertEqual(output[i + 3], 255, "标识范围外的人物与动画不得被清除")
+                    XCTAssertEqual(output[i], 242)
+                }
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(destination, .readOnly)
+        try DynamicThemeVideoProcessor.removeBackground(from: source, to: destination, background: key)
+        CVPixelBufferLockBaseAddress(destination, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(destination, .readOnly) }
+        XCTAssertEqual(output[stride + 4 + 3], 255, "通用转换默认不得清除标识区域")
+    }
+
+    @MainActor
+    func testDynamicThemeAssetIsBundledSilentAndHasTransparentFrames() async throws {
+        let url = try XCTUnwrap(DynamicThemeAsset.url, "人物主题必须内置，不依赖下载目录")
+        let asset = AVURLAsset(url: url)
+        let videoTracks = try await asset.loadTracks(withMediaType: .video)
+        let audioTracks = try await asset.loadTracks(withMediaType: .audio)
+        let track = try XCTUnwrap(videoTracks.first)
+        let size = try await track.load(.naturalSize)
+        let fps = try await track.load(.nominalFrameRate)
+        let duration = try await asset.load(.duration)
+        XCTAssertEqual(size, CGSize(width: 704, height: 1248))
+        XCTAssertEqual(fps, 24)
+        XCTAssertEqual(CMTimeGetSeconds(duration), 121.0 / 24, accuracy: 0.01)
+        XCTAssertTrue(audioTracks.isEmpty)
+        let reader = try AVAssetReader(asset: asset)
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
+        ])
+        reader.add(output)
+        XCTAssertTrue(reader.startReading())
+        var frames = 0
+        while let sample = output.copyNextSampleBuffer() {
+            let buffer = try XCTUnwrap(CMSampleBufferGetImageBuffer(sample))
+            CVPixelBufferLockBaseAddress(buffer, .readOnly)
+            let bytes = try XCTUnwrap(CVPixelBufferGetBaseAddress(buffer)).assumingMemoryBound(to: UInt8.self)
+            let width = CVPixelBufferGetWidth(buffer)
+            let height = CVPixelBufferGetHeight(buffer)
+            let stride = CVPixelBufferGetBytesPerRow(buffer)
+            XCTAssertEqual(bytes[3], 0, "每一帧的背景角落必须透明")
+            XCTAssertEqual(bytes[(width - 1) * 4 + 3], 0)
+            var labelAlpha: UInt8 = 0
+            for y in 28..<78 {
+                for x in 40..<146 { labelAlpha = max(labelAlpha, bytes[y * stride + x * 4 + 3]) }
+            }
+            XCTAssertEqual(labelAlpha, 0, "每一帧左上角的 AI生成 文字、边框与压缩残影必须全部透明")
+            // Coordinates refer to exact decoded frames, not a fixed point throughout the animation.
+            if frames == 72 {
+                XCTAssertGreaterThan(bytes[626 * stride + 580 * 4 + 3], 240,
+                                     "原先漏掉的独立蓝色动画细节必须保留")
+            }
+            if frames == 96 {
+                XCTAssertEqual(bytes[511 * stride + 548 * 4 + 3], 0,
+                               "头发与身体之间的原背景孔洞必须扣掉")
+            }
+            if frames == 120 {
+                XCTAssertEqual(bytes[516 * stride + 536 * 4 + 3], 0,
+                               "人物移动后发丝孔洞仍必须透明")
+            }
+            // The person moves across the frame; a fixed center pixel can become background.
+            var opaqueSamples = 0
+            var transparentSamples = 0
+            for y in Swift.stride(from: 0, to: height, by: 8) {
+                for x in Swift.stride(from: 0, to: width, by: 8) {
+                    let alpha = bytes[y * stride + x * 4 + 3]
+                    if alpha > 240 { opaqueSamples += 1 }
+                    if alpha == 0 { transparentSamples += 1 }
+                }
+            }
+            let totalSamples = (width / 8) * (height / 8)
+            XCTAssertGreaterThan(opaqueSamples, totalSamples / 5, "每一帧都应保留实体人物")
+            XCTAssertGreaterThan(transparentSamples, totalSamples / 3, "背景应占有足够的完全透明区域")
+            CVPixelBufferUnlockBaseAddress(buffer, .readOnly)
+            frames += 1
+        }
+        XCTAssertEqual(reader.status, .completed)
+        XCTAssertEqual(frames, 121)
+    }
+
+    @MainActor
+    func testDynamicThemeUsesTransparentNonInteractiveWindowAndTracksWorkbench() throws {
+        _ = NSApplication.shared
+        let controller = DynamicThemeWindowController()
+        let parent = NSWindow(contentRect: NSRect(x: 50, y: 50, width: 920, height: 720),
+                              styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        parent.isReleasedWhenClosed = false
+        defer { controller.close(); parent.close() }
+        parent.makeKeyAndOrderFront(nil)
+        controller.attach(to: parent)
+        let theme = try XCTUnwrap(controller.themeWindow)
+        XCTAssertEqual(theme.styleMask, .borderless)
+        XCTAssertFalse(theme.canBecomeKey)
+        XCTAssertFalse(theme.canBecomeMain)
+        XCTAssertFalse(theme.isOpaque)
+        XCTAssertEqual(theme.backgroundColor, .clear)
+        XCTAssertFalse(theme.hasShadow)
+        XCTAssertTrue(theme.ignoresMouseEvents)
+        XCTAssertTrue(theme.parent === parent)
+        XCTAssertEqual(theme.frame.height, parent.frame.height)
+        XCTAssertEqual(theme.frame.minY, parent.frame.minY)
+        XCTAssertTrue(try XCTUnwrap(controller.player).isMuted)
+        let view = try XCTUnwrap(theme.contentView as? DynamicThemePlayerView)
+        XCTAssertFalse(view.isOpaque)
+        XCTAssertFalse(view.playerLayer.isOpaque)
+        XCTAssertEqual(view.playerLayer.videoGravity, .resizeAspect)
+        controller.attach(to: parent)
+        XCTAssertTrue(controller.themeWindow === theme, "重复配置不得创建重复播放器/窗口")
+        parent.setFrameOrigin(NSPoint(x: parent.frame.minX - 20, y: parent.frame.minY + 10))
+        XCTAssertEqual(theme.frame.minY, parent.frame.minY)
+        parent.setContentSize(NSSize(width: 940, height: 760))
+        XCTAssertEqual(theme.frame.height, parent.frame.height)
+        parent.close()
+        XCTAssertNil(controller.themeWindow)
+        XCTAssertNil(controller.player)
+    }
+
+    @MainActor
+    func testReminderCoversDynamicThemeAndClosingReminderRestoresIt() throws {
+        _ = NSApplication.shared
+        let (store, defaults, suite) = try makeStore(alertCoordinator: AlertSpy())
+        let launcher = StrongReminderWindowLauncher(store: store)
+        let controller = DynamicThemeWindowController()
+        let parent = NSWindow(contentRect: NSRect(x: 50, y: 50, width: 920, height: 720),
+                              styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        parent.isReleasedWhenClosed = false
+        defer {
+            controller.close(); launcher.closeWindow(); parent.close(); store.stop()
+            defaults.removePersistentDomain(forName: suite)
+        }
+        parent.makeKeyAndOrderFront(nil)
+        controller.attach(to: parent)
+        let theme = try XCTUnwrap(controller.themeWindow)
+        XCTAssertFalse(controller.isCoveredByReminder)
+        launcher.showWindow(attachedTo: parent)
+        XCTAssertTrue(launcher.isShowing(attachedTo: parent))
+        XCTAssertTrue(controller.isCoveredByReminder)
+        XCTAssertFalse(theme.isVisible, "提醒必须完全覆盖人物，不能从面板边缘透出")
+        XCTAssertEqual(controller.player?.rate, 0, "被覆盖时停止解码播放")
+        XCTAssertEqual(theme.frame.minX, launcher.editorWindow?.frame.minX)
+        XCTAssertEqual(theme.frame.height, launcher.editorWindow?.frame.height)
+        launcher.closeWindow()
+        XCTAssertFalse(controller.isCoveredByReminder)
+        XCTAssertTrue(controller.themeWindow === theme, "关闭提醒只恢复原主题，不重建")
+        XCTAssertTrue(theme.isVisible, "关闭提醒立刻恢复人物窗口")
+        XCTAssertTrue(theme.parent === parent, "隐藏再恢复后必须重新吸附主窗口")
+        XCTAssertFalse(launcher.isShowing(attachedTo: parent))
+        let otherParent = NSWindow(contentRect: .zero, styleMask: [], backing: .buffered, defer: false)
+        otherParent.isReleasedWhenClosed = false
+        NotificationCenter.default.post(name: .strongReminderVisibilityChanged, object: otherParent,
+                                        userInfo: ["isVisible": true])
+        XCTAssertFalse(controller.isCoveredByReminder, "其他工作台的提醒不得影响当前主题")
+        otherParent.close()
+        launcher.showWindow(attachedTo: parent)
+        parent.close()
+        XCTAssertNil(controller.player)
+        XCTAssertNil(controller.themeWindow)
+        XCTAssertNil(launcher.editorWindow)
+    }
+
+    @MainActor
+    func testOpeningWorkbenchAutomaticallyShowsLoopingThemeWithoutOpeningReminder() async throws {
+        _ = NSApplication.shared
+        let host = NSHostingController(rootView: WorkbenchView())
+        let parent = NSWindow(contentViewController: host)
+        parent.isReleasedWhenClosed = false
+        parent.setContentSize(NSSize(width: 920, height: 720))
+        defer { parent.close() }
+        parent.makeKeyAndOrderFront(nil)
+        NSApplication.shared.activate(ignoringOtherApps: true)
+        var theme: NSWindow?
+        for _ in 0..<30 {
+            theme = parent.childWindows?.first { $0.title == "动态主题" }
+            if theme != nil { break }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        let window = try XCTUnwrap(theme, "打开工作台就必须创建主题，不需要点击使用")
+        XCTAssertTrue(window.isVisible)
+        XCTAssertFalse(StrongReminderWindowLauncher.shared.isShowing(attachedTo: parent))
+        let view = try XCTUnwrap(window.contentView as? DynamicThemePlayerView)
+        let player = try XCTUnwrap(view.playerLayer.player)
+        for _ in 0..<40 {
+            if view.playerLayer.isReadyForDisplay { break }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        XCTAssertTrue(view.playerLayer.isReadyForDisplay, "透明视频必须真实解码出画面")
+        XCTAssertEqual(player.rate, 1)
+        let firstItem = player.currentItem
+        try await Task.sleep(for: .seconds(6))
+        XCTAssertEqual(player.rate, 1, "超过原片时长后仍应循环播放")
+        XCTAssertNotNil(player.currentItem)
+        XCTAssertFalse(player.currentItem === firstItem, "应循环到下一个视频实例")
+        parent.miniaturize(nil)
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertFalse(window.isVisible)
+        XCTAssertEqual(player.rate, 0)
+        parent.deminiaturize(nil)
+        parent.makeKeyAndOrderFront(nil)
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertTrue(window.isVisible)
+        XCTAssertTrue(window.parent === parent)
+        parent.close()
+        XCTAssertFalse(window.isVisible)
+        XCTAssertEqual(player.rate, 0)
+        XCTAssertNil(view.playerLayer.player)
+    }
+
+    @MainActor
+    func testDynamicThemeHandlesMissingAssetWithoutCreatingBlankSidebar() {
+        let controller = DynamicThemeWindowController(assetURL: nil)
+        let parent = NSWindow(contentRect: .zero, styleMask: [], backing: .buffered, defer: false)
+        parent.isReleasedWhenClosed = false
+        defer { controller.close(); parent.close() }
+        controller.attach(to: parent)
+        XCTAssertNil(controller.themeWindow)
+        XCTAssertNil(controller.player)
+    }
+
+    func testWorkbenchIconMetricsRestoreFullSizeReminderStyle() {
+        XCTAssertEqual(WorkbenchIconMetrics.size, 44)
+        XCTAssertEqual(WorkbenchIconMetrics.cornerRadius, 11)
+        XCTAssertEqual(WorkbenchIconMetrics.symbolSize, 26)
+        XCTAssertEqual(WorkbenchIconMetrics.shadowRadius, 5)
+    }
+
+    @MainActor
+    func testReminderButtonTonesReuseIconPalette() {
+        XCTAssertEqual(StrongReminderButtonTone.blue.color, StrongReminderStyle.blue)
+        XCTAssertEqual(StrongReminderButtonTone.green.color, StrongReminderStyle.green)
+        XCTAssertEqual(StrongReminderButtonTone.orange.color, StrongReminderStyle.orange)
+    }
+
+    @MainActor
+    func testReminderButtonSizesRenderConsistentlyInBothAppearances() throws {
+        for appearance in [ColorScheme.light, .dark] {
+            for size in StrongReminderButtonSize.allCases {
+                for tone in StrongReminderButtonTone.allCases {
+                    let bitmap = try renderIcon(Button("保存") {}
+                        .buttonStyle(StrongReminderButtonStyle(tone: tone, size: size))
+                        .environment(\.colorScheme, appearance))
+                    XCTAssertEqual(bitmap.pixelsHigh, Int(size.height * 2))
+                    if size == .icon { XCTAssertEqual(bitmap.pixelsWide, Int(size.height * 2)) }
+                    XCTAssertGreaterThan(bitmap.pixelsWide, 0)
+                }
+            }
+        }
+    }
+
+    @MainActor
+    func testReminderActionGroupsFitTheirNarrowestContainersWithoutCompressingLabels() throws {
+        let groups: [(AnyView, CGFloat)] = [
+            // 360pt sidebar minus row padding, completion/detail controls and gaps.
+            (AnyView(HStack(spacing: 8) {
+                Button {} label: { Label("2026/12/31", systemImage: "calendar").fixedSize() }
+                    .buttonStyle(StrongReminderButtonStyle(size: .compact))
+                Button {} label: { Label("23:59", systemImage: "clock.fill").fixedSize() }
+                    .buttonStyle(StrongReminderButtonStyle(tone: .orange, size: .compact))
+            }), 232),
+            (AnyView(HStack(spacing: 8) {
+                Button("今天") {}.buttonStyle(StrongReminderButtonStyle(size: .compact))
+                Button("明天") {}.buttonStyle(StrongReminderButtonStyle(size: .compact))
+                Button("1 小时后") {}.buttonStyle(StrongReminderButtonStyle(tone: .orange, size: .compact))
+            }), 300),
+            (AnyView(HStack(spacing: 8) {
+                Button("移除提醒", role: .destructive) {}
+                    .buttonStyle(StrongReminderButtonStyle(emphasis: .quiet, size: .compact))
+                Button("取消") {}.buttonStyle(StrongReminderButtonStyle(tone: .neutral, size: .compact))
+                Button {} label: { Label("保存", systemImage: "checkmark").fixedSize() }
+                    .buttonStyle(StrongReminderButtonStyle(emphasis: .prominent, size: .compact))
+            }), 300),
+            (AnyView(HStack(spacing: 8) {
+                Button {} label: { Label("稍后 5 分钟", systemImage: "clock.arrow.circlepath").fixedSize() }
+                    .buttonStyle(StrongReminderButtonStyle(tone: .orange))
+                Button {} label: { Label("完成", systemImage: "checkmark").fixedSize() }
+                    .buttonStyle(StrongReminderButtonStyle(tone: .green, emphasis: .prominent))
+            }), 392),
+            (AnyView(HStack(spacing: 8) {
+                Text("提醒详情").font(.headline)
+                Button {} label: { Label("完成", systemImage: "checkmark").fixedSize() }
+                    .buttonStyle(StrongReminderButtonStyle(tone: .green, emphasis: .prominent))
+            }), 314),
+            (AnyView(HStack(spacing: 8) {
+                Text("关闭窗口 = 稍后 5 分钟").font(.caption)
+                HStack(spacing: 5) {
+                    Text("全部稍后提醒")
+                    Image(systemName: "chevron.down").imageScale(.small)
+                }.modifier(StrongReminderControlSurface(tone: .orange, size: .compact))
+            }), 392)
+        ]
+        for appearance in [ColorScheme.light, .dark] {
+            for (group, availableWidth) in groups {
+                let bitmap = try renderIcon(group.fixedSize().environment(\.colorScheme, appearance))
+                XCTAssertLessThanOrEqual(CGFloat(bitmap.pixelsWide) / 2, availableWidth,
+                                         "完整文案应在实际容器内显示，不依赖压缩文字")
+                XCTAssertLessThanOrEqual(bitmap.pixelsHigh, 64, "按钮组合应保持单行布局")
+            }
+        }
+    }
+
+    @MainActor
+    func testReminderButtonSelectedAndDisabledSurfacesRemainDistinct() throws {
+        for appearance in [ColorScheme.light, .dark] {
+            for tone in [StrongReminderButtonTone.blue, .green, .orange] {
+                let label = Image(systemName: "checkmark")
+                let selected = label.modifier(StrongReminderControlSurface(tone: tone, size: .icon, isSelected: true))
+                    .environment(\.colorScheme, appearance)
+                let normal = try renderIcon(label.modifier(StrongReminderControlSurface(tone: tone, size: .icon))
+                    .environment(\.colorScheme, appearance))
+                let active = try renderIcon(selected)
+                let disabled = try renderIcon(selected.environment(\.isEnabled, false))
+                // Sample the surface, away from the glyph and rounded corner.
+                let x = active.pixelsWide - 8
+                let y = active.pixelsHigh / 2
+                let normalColor = try XCTUnwrap(normal.colorAt(x: x, y: y)?.usingColorSpace(.sRGB))
+                let activeColor = try XCTUnwrap(active.colorAt(x: x, y: y)?.usingColorSpace(.sRGB))
+                let disabledColor = try XCTUnwrap(disabled.colorAt(x: x, y: y))
+                XCTAssertGreaterThan(abs(activeColor.redComponent - normalColor.redComponent) +
+                                     abs(activeColor.greenComponent - normalColor.greenComponent) +
+                                     abs(activeColor.blueComponent - normalColor.blueComponent), 0.1)
+                XCTAssertGreaterThan(activeColor.alphaComponent, 0.95)
+                XCTAssertEqual(disabledColor.alphaComponent, activeColor.alphaComponent * 0.42, accuracy: 0.03)
+            }
+        }
+    }
+
+    @MainActor
+    func testReminderIconRenderedBoundsMatchOtherComponentIcons() throws {
+        for size: CGFloat in [44, 36] {
+            let reminderBounds = try renderedIconBounds(StrongReminderIcon().frame(width: size, height: size))
+            for icon in [AnyView(BatchAccessWorkbenchIcon()), AnyView(CustomsWorkbenchIcon()),
+                         AnyView(RandomClockWorkbenchIcon())] {
+                let otherBounds = try renderedIconBounds(icon.frame(width: size, height: size))
+                XCTAssertEqual(reminderBounds.width, otherBounds.width, accuracy: 1)
+                XCTAssertEqual(reminderBounds.height, otherBounds.height, accuracy: 1)
+                XCTAssertEqual(reminderBounds.midX, otherBounds.midX, accuracy: 0.5)
+                XCTAssertEqual(reminderBounds.midY, otherBounds.midY, accuracy: 0.5)
+            }
+            XCTAssertEqual(reminderBounds.width, size, accuracy: 1)
+        }
+    }
+
+    @MainActor
+    func testAllWorkbenchIconsShareGradientAndKeepDistinctColoredSymbols() throws {
+        let icons: [(AnyView, [(CGFloat, CGFloat, CGFloat)])] = [
+            (AnyView(BatchAccessWorkbenchIcon()), [(0.94, 0.38, 0.17)]),
+            (AnyView(CustomsWorkbenchIcon()), [(0.10, 0.48, 0.62)]),
+            (AnyView(RandomClockWorkbenchIcon()), [(0.28, 0.62, 0.85)]),
+            (AnyView(StrongReminderIcon()), [(0.20, 0.68, 0.38), (0.18, 0.53, 0.93), (0.96, 0.55, 0.16)])
+        ]
+        var background: NSColor?
+        for (index, (icon, colors)) in icons.enumerated() {
+            let bitmap = try renderIcon(icon.frame(width: 44, height: 44))
+            let sample = try XCTUnwrap(bitmap.colorAt(x: 44, y: 8)?.usingColorSpace(.sRGB))
+            if let background {
+                XCTAssertEqual(sample.redComponent, background.redComponent, accuracy: 0.01)
+                XCTAssertEqual(sample.greenComponent, background.greenComponent, accuracy: 0.01)
+                XCTAssertEqual(sample.blueComponent, background.blueComponent, accuracy: 0.01)
+            } else { background = sample }
+            XCTAssertGreaterThan(sample.redComponent, 0.8)
+            XCTAssertGreaterThan(sample.greenComponent, 0.8)
+            XCTAssertGreaterThan(sample.blueComponent, 0.9)
+            for (red, green, blue) in colors {
+                // Calibrate through the same renderer: HDR/color management can transform sRGB values.
+                let swatch = try renderIcon(Color(.sRGB, red: red, green: green, blue: blue)
+                    .frame(width: 4, height: 4))
+                let expected = try XCTUnwrap(swatch.colorAt(x: 4, y: 4)?.usingColorSpace(.sRGB))
+                var matchingPixels = 0
+                for y in 12..<76 {
+                    for x in 12..<76 {
+                        guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
+                        if abs(color.redComponent - expected.redComponent) < 0.06 &&
+                            abs(color.greenComponent - expected.greenComponent) < 0.06 &&
+                            abs(color.blueComponent - expected.blueComponent) < 0.06 {
+                            matchingPixels += 1
+                        }
+                    }
+                }
+                XCTAssertGreaterThan(matchingPixels, 4, "图标 \(index) 的识别色 (\(red), \(green), \(blue)) 必须可见")
+            }
+        }
+    }
+
+    @MainActor
+    private func renderIcon<Content: View>(_ view: Content) throws -> NSBitmapImageRep {
+        let renderer = ImageRenderer(content: view)
+        renderer.scale = 2
+        return NSBitmapImageRep(cgImage: try XCTUnwrap(renderer.cgImage))
+    }
+
+    @MainActor
+    private func renderedIconBounds<Content: View>(_ view: Content) throws -> CGRect {
+        let bitmap = try renderIcon(view)
+        var minX = bitmap.pixelsWide
+        var minY = bitmap.pixelsHigh
+        var maxX = -1
+        var maxY = -1
+        for y in 0..<bitmap.pixelsHigh {
+            for x in 0..<bitmap.pixelsWide where (bitmap.colorAt(x: x, y: y)?.alphaComponent ?? 0) > 0.5 {
+                minX = min(minX, x)
+                minY = min(minY, y)
+                maxX = max(maxX, x)
+                maxY = max(maxY, y)
+            }
+        }
+        XCTAssertGreaterThanOrEqual(maxX, minX, "图标应包含可见内容")
+        return CGRect(x: CGFloat(minX) / 2, y: CGFloat(minY) / 2,
+                      width: CGFloat(maxX - minX + 1) / 2, height: CGFloat(maxY - minY + 1) / 2)
+    }
+
+    @MainActor
+    func testDockedEditorIsBorderlessKeyboardEditableAndRestoresWorkbenchShadowOnClose() throws {
+        _ = NSApplication.shared
+        let (store, defaults, suite) = try makeStore(alertCoordinator: AlertSpy())
+        let launcher = StrongReminderWindowLauncher(store: store)
+        let parent = NSWindow(contentRect: NSRect(x: 50, y: 50, width: 920, height: 720),
+                              styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        parent.isReleasedWhenClosed = false
+        parent.hasShadow = true
+        defer {
+            launcher.closeWindow()
+            parent.close()
+            store.stop()
+            defaults.removePersistentDomain(forName: suite)
+        }
+        launcher.showWindow(attachedTo: parent)
+        let editor = try XCTUnwrap(launcher.editorWindow)
+        XCTAssertEqual(editor.styleMask, .borderless)
+        XCTAssertFalse(editor.hasShadow)
+        XCTAssertFalse(parent.hasShadow)
+        XCTAssertTrue(editor.canBecomeKey, "无标题栏侧栏仍必须接受文本编辑")
+        XCTAssertFalse(editor.canBecomeMain, "主窗口身份应保留在工作台")
+        XCTAssertTrue(editor.parent === parent)
+        XCTAssertTrue(editor.isVisible)
+        XCTAssertEqual(editor.frame.height, parent.frame.height)
+        XCTAssertEqual(editor.frame.minY, parent.frame.minY)
+        let initialWidth = editor.frame.width
+        parent.setFrame(NSRect(x: parent.frame.minX, y: parent.frame.minY + 10,
+                               width: parent.frame.width, height: 740), display: true)
+        XCTAssertEqual(editor.frame.height, parent.frame.height)
+        XCTAssertEqual(editor.frame.minY, parent.frame.minY)
+        XCTAssertEqual(editor.frame.width, initialWidth)
+        editor.performClose(nil)
+        XCTAssertNil(launcher.editorWindow)
+        XCTAssertTrue(parent.hasShadow)
+        XCTAssertTrue(parent.childWindows?.isEmpty != false)
+        XCTAssertTrue(store.isRunning, "收起侧栏不得停止定时提醒")
+        launcher.showWindow(attachedTo: parent)
+        XCTAssertFalse(parent.hasShadow)
+        parent.close()
+        XCTAssertNil(launcher.editorWindow)
+        XCTAssertTrue(parent.hasShadow)
+    }
+
+    @MainActor
+    func testDockedEditorCanStillCloseWhenStorageCannotBeRead() throws {
+        _ = NSApplication.shared
+        let (original, defaults, suite) = try makeStore(alertCoordinator: AlertSpy())
+        defaults.set(Data("invalid json".utf8), forKey: "items")
+        let store = StrongReminderStore(defaults: defaults, storageKey: "items", alertCoordinator: AlertSpy())
+        let launcher = StrongReminderWindowLauncher(store: store)
+        let parent = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 920, height: 720),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        parent.isReleasedWhenClosed = false
+        defer {
+            launcher.closeWindow()
+            parent.close()
+            original.stop()
+            store.stop()
+            defaults.removePersistentDomain(forName: suite)
+        }
+        XCTAssertNotNil(store.persistenceError)
+        launcher.showWindow(attachedTo: parent)
+        try XCTUnwrap(launcher.editorWindow).performClose(nil)
+        XCTAssertNil(launcher.editorWindow)
+        XCTAssertTrue(store.isRunning)
+    }
+
+    func testDetailsLayoutKeepsBothEditingPanesVisibleWithoutOverlapOnNarrowScreens() {
+        for screenWidth: CGFloat in [1024, 1366, 1512, 1920] {
+            let screen = NSRect(x: -1512, y: 0, width: screenWidth, height: 945)
+            let parent = NSRect(x: -1300, y: 50, width: 920, height: 720)
+            let editorWidth = min(440, max(360, screenWidth - 920))
+            let fitted = StrongReminderDetailsLayout.fittedParent(parent, in: screen, editorWidth: editorWidth)
+            let editor = StrongReminderDockLayout.childFrame(beside: fitted, width: editorWidth)
+            let details = StrongReminderDetailsLayout.detailsFrame(beside: editor)
+            XCTAssertEqual(details.minX, editor.maxX, "详情面板必须直接贴合列表，尖头不得占用额外间距")
+            XCTAssertEqual(fitted.size, parent.size)
+            XCTAssertGreaterThanOrEqual(editor.minX, screen.minX)
+            XCTAssertLessThanOrEqual(details.maxX, screen.maxX)
+            XCTAssertFalse(editor.intersects(details))
+            XCTAssertFalse(fitted.intersects(editor))
+            XCTAssertEqual(details.minY, editor.minY)
+            XCTAssertEqual(details.height, editor.height)
+        }
+        XCTAssertEqual(StrongReminderDetailsLayout.pointerY(sourceY: 120, height: 720), 120)
+        XCTAssertEqual(StrongReminderDetailsLayout.pointerY(sourceY: 580, height: 720), 580)
+        XCTAssertEqual(StrongReminderDetailsLayout.pointerY(sourceY: -30, height: 720), 24)
+        XCTAssertEqual(StrongReminderDetailsLayout.pointerY(sourceY: 800, height: 720), 696)
+    }
+
+    func testDetailsPointerTracksVisibleButtonsAndHidesOnlyWhenFullyScrolledOut() {
+        let list = CGRect(x: 0, y: 100, width: 440, height: 500)
+        func pointer(_ source: CGRect) -> CGFloat? {
+            StrongReminderDetailsLayout.pointerY(source: source, visibleList: list, height: 720)
+        }
+        XCTAssertEqual(pointer(CGRect(x: 382, y: 160, width: 32, height: 32)), 176)
+        XCTAssertEqual(pointer(CGRect(x: 382, y: 280, width: 32, height: 32)), 296)
+        XCTAssertEqual(pointer(CGRect(x: 70, y: 200, width: 90, height: 24)), 212)
+        XCTAssertEqual(pointer(CGRect(x: 170, y: 200, width: 90, height: 24)), 212)
+        XCTAssertEqual(pointer(CGRect(x: 382, y: 80, width: 32, height: 32)), 109,
+                       "来源按钮部分可见时，尖头应留在列表可视边缘")
+        XCTAssertEqual(pointer(CGRect(x: 382, y: 590, width: 32, height: 32)), 591)
+        XCTAssertNil(pointer(CGRect(x: 382, y: 50, width: 32, height: 32)))
+        XCTAssertNil(pointer(CGRect(x: 382, y: 610, width: 32, height: 32)))
+        XCTAssertNil(pointer(.zero))
+    }
+
+    @MainActor
+    func testDetailsPointerRendersAsVisibleLeftFacingBlueTriangleInBothAppearances() throws {
+        for appearance in [ColorScheme.light, .dark] {
+            let bitmap = try renderIcon(StrongReminderSourcePointer().fill(StrongReminderStyle.blue)
+                .frame(width: StrongReminderDetailsLayout.pointerWidth,
+                       height: StrongReminderDetailsLayout.pointerHeight)
+                .environment(\.colorScheme, appearance))
+            XCTAssertEqual(bitmap.pixelsWide, 20)
+            XCTAssertEqual(bitmap.pixelsHigh, 36)
+            let tip = try XCTUnwrap(bitmap.colorAt(x: 2, y: 18)?.usingColorSpace(.sRGB))
+            XCTAssertGreaterThan(tip.alphaComponent, 0.95)
+            XCTAssertGreaterThan(tip.blueComponent, tip.redComponent + 0.25)
+            XCTAssertLessThan(bitmap.colorAt(x: 2, y: 2)?.alphaComponent ?? 1, 0.1)
+            XCTAssertGreaterThan(bitmap.colorAt(x: 18, y: 18)?.alphaComponent ?? 0, 0.95)
+        }
+    }
+
+    @MainActor
+    func testDetailsPanelActuallyRendersSourcePointerAtSeamForEachEntry() throws {
+        let (store, defaults, suite) = try makeStore(alertCoordinator: AlertSpy())
+        defer { store.stop(); defaults.removePersistentDomain(forName: suite) }
+        var items: [StrongReminderItem] = []
+        for title in ["第一条提醒", "第二条提醒"] {
+            let id = store.add()
+            var item = try XCTUnwrap(store.item(id: id))
+            item.title = title
+            store.update(item)
+            items.append(item)
+        }
+        let session = StrongReminderDetailsSession(store: store)
+        let swatch = try renderIcon(StrongReminderStyle.blue.frame(width: 4, height: 4))
+        let expected = try XCTUnwrap(swatch.colorAt(x: 4, y: 4)?.usingColorSpace(.sRGB))
+        for appearance in [ColorScheme.light, .dark] {
+            var infoY: [CGFloat] = []
+            for item in items {
+                for entry in [StrongReminderScheduleEntry?.none, .date, .time] {
+                    session.select(item, entry: entry)
+                    let bitmap = try renderIcon(StrongReminderEditorView(store: store, detailsSession: session)
+                        .frame(width: session.editorWidth + StrongReminderDetailsLayout.width, height: 720)
+                        .environment(\.colorScheme, appearance))
+                    var matchingRows: [CGFloat] = []
+                    let x = Int((session.editorWidth - StrongReminderDetailsLayout.pointerWidth / 2) * 2)
+                    for y in 0..<bitmap.pixelsHigh {
+                        let color = try XCTUnwrap(bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB))
+                        if color.alphaComponent > 0.95 &&
+                            abs(color.redComponent - expected.redComponent) < 0.04 &&
+                            abs(color.greenComponent - expected.greenComponent) < 0.04 &&
+                            abs(color.blueComponent - expected.blueComponent) < 0.04 {
+                            matchingRows.append(CGFloat(y) / 2)
+                        }
+                    }
+                    XCTAssertGreaterThan(matchingRows.count, 8, "详情展开后必须在接缝绘制来源尖头，入口：\(String(describing: entry))")
+                    if entry == nil, !matchingRows.isEmpty {
+                        infoY.append(matchingRows.reduce(0, +) / CGFloat(matchingRows.count))
+                    }
+                }
+            }
+            XCTAssertEqual(infoY.count, 2)
+            if infoY.count == 2 {
+                XCTAssertGreaterThan(abs(infoY[1] - infoY[0]), 50, "切换提醒项后尖头应跟随来源行")
+            }
+        }
+    }
+
+    @MainActor
+    func testDetailsDraftWaitsForExplicitCloseAndPreservesConcurrentListEditsAndSnooze() throws {
+        let (store, defaults, suite) = try makeStore(alertCoordinator: AlertSpy())
+        defer { store.stop(); defaults.removePersistentDomain(forName: suite) }
+        let id = try addScheduledItem(to: store, at: Date().addingTimeInterval(3600))
+        let initial = try XCTUnwrap(store.item(id: id))
+        let session = StrongReminderDetailsSession(store: store)
+        session.select(initial)
+        session.draft.title = "详情草稿标题"
+        session.draft.notes = "详情备注"
+        session.draft.date = initial.date.addingTimeInterval(600)
+        XCTAssertEqual(store.item(id: id), initial, "草稿编辑不得提前触发调度")
+        var latest = initial
+        latest.title = "列表中较新的标题"
+        latest.priority = .high
+        store.update(latest)
+        store.snooze(ids: [id])
+        let snoozedUntil = store.item(id: id)?.snoozedUntil
+        session.close()
+        let saved = try XCTUnwrap(store.item(id: id))
+        XCTAssertEqual(saved.title, latest.title)
+        XCTAssertEqual(saved.notes, "详情备注")
+        XCTAssertEqual(saved.priority, .high)
+        XCTAssertEqual(saved.snoozedUntil, snoozedUntil)
+        XCTAssertEqual(saved.date, Calendar.current.dateInterval(of: .minute, for: initial.date.addingTimeInterval(600))?.start)
+        XCTAssertNil(session.selectedID)
+    }
+
+    @MainActor
+    func testDetailsSaveDoesNotUndoCompletionAndDateEntryPreservesDateOnlySchedule() throws {
+        let (store, defaults, suite) = try makeStore(alertCoordinator: AlertSpy())
+        defer { store.stop(); defaults.removePersistentDomain(forName: suite) }
+        let id = store.add()
+        var item = try XCTUnwrap(store.item(id: id))
+        item.title = "仅日期提醒"
+        item.hasDate = true
+        item.date = Date().addingTimeInterval(86400)
+        store.update(item)
+        let session = StrongReminderDetailsSession(store: store)
+        session.select(item, entry: .date)
+        XCTAssertFalse(session.draft.hasTime)
+        session.draft.notes = "完成后仍保留备注"
+        store.setCompleted(id: id, completed: true)
+        session.close()
+        XCTAssertTrue(store.item(id: id)?.isCompleted == true)
+        XCTAssertFalse(store.item(id: id)?.hasTime == true)
+        XCTAssertEqual(store.item(id: id)?.notes, "完成后仍保留备注")
+        let second = store.add()
+        let blank = try XCTUnwrap(store.item(id: second))
+        session.select(blank, entry: .time)
+        XCTAssertTrue(session.draft.hasDate)
+        XCTAssertTrue(session.draft.hasTime)
+        XCTAssertEqual(store.item(id: second), blank)
+        session.close()
+        XCTAssertTrue(store.item(id: second)?.hasTime == true)
+    }
+
+    @MainActor
+    func testDockedDetailsRemainOpenAfterFocusChangeAndCloseBeforeEditor() async throws {
+        _ = NSApplication.shared
+        let (store, defaults, suite) = try makeStore(alertCoordinator: AlertSpy())
+        let launcher = StrongReminderWindowLauncher(store: store)
+        let parent = NSWindow(contentRect: NSRect(x: 50, y: 50, width: 920, height: 720),
+                              styleMask: [.titled, .resizable, .closable], backing: .buffered, defer: false)
+        parent.isReleasedWhenClosed = false
+        defer {
+            launcher.closeWindow(); parent.close(); store.stop()
+            defaults.removePersistentDomain(forName: suite)
+        }
+        launcher.showWindow(attachedTo: parent)
+        let editor = try XCTUnwrap(launcher.editorWindow)
+        let previousParentX = parent.frame.minX
+        let initialWidth = editor.frame.width
+        let id = store.add()
+        var item = try XCTUnwrap(store.item(id: id))
+        item.title = "详情吸附测试"
+        store.update(item)
+        launcher.detailsSession.select(item)
+        try await Task.sleep(for: .milliseconds(300))
+        editor.contentView?.layoutSubtreeIfNeeded()
+        XCTAssertEqual(editor.frame.height, parent.frame.height)
+        XCTAssertEqual(editor.frame.minY, parent.frame.minY)
+        XCTAssertEqual(editor.frame.width, initialWidth + StrongReminderDetailsLayout.width)
+        XCTAssertEqual(editor.frame.minX, parent.frame.maxX)
+        parent.makeKeyAndOrderFront(nil)
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(launcher.detailsSession.selectedID, id, "失去焦点不应关闭详情")
+        XCTAssertTrue(editor.isVisible)
+        launcher.detailsSession.draft.notes = "手动完成保存"
+        editor.performClose(nil)
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertNil(launcher.detailsSession.selectedID)
+        XCTAssertTrue(launcher.editorWindow === editor, "第一次关闭仅收起详情")
+        XCTAssertEqual(store.item(id: id)?.notes, "手动完成保存")
+        XCTAssertEqual(editor.frame.width, initialWidth)
+        XCTAssertEqual(parent.frame.minX, previousParentX)
+        editor.performClose(nil)
+        XCTAssertNil(launcher.editorWindow)
+    }
+
+    @MainActor
+    func testAlarmStaysVisibleThroughClockRollbackAndScheduleEditingUntilManualClose() throws {
+        _ = NSApplication.shared
+        let tone = ToneSpy()
+        let coordinator = StrongReminderAlertCoordinator(tonePlayer: tone)
+        let (store, defaults, suite) = try makeStore(alertCoordinator: coordinator)
+        defer { store.stop(); defaults.removePersistentDomain(forName: suite) }
+        let due = Date().addingTimeInterval(3600)
+        let id = try addScheduledItem(to: store, at: due)
+        store.checkDueItems(at: due)
+        let window = try XCTUnwrap(coordinator.window)
+        store.checkDueItems(at: due.addingTimeInterval(-7200))
+        XCTAssertEqual(store.activeIDs, [id])
+        XCTAssertTrue(window.isVisible)
+        var item = try XCTUnwrap(store.item(id: id))
+        item.date = due.addingTimeInterval(86400)
+        item.title = "修改仍需手动关闭"
+        store.update(item)
+        for _ in 0..<3 { store.checkDueItems() }
+        XCTAssertTrue(coordinator.window === window)
+        XCTAssertTrue(window.isVisible)
+        XCTAssertTrue(tone.isRinging)
+        window.performClose(nil)
+        XCTAssertNil(coordinator.window)
+        XCTAssertFalse(tone.isRinging)
+        XCTAssertTrue(store.activeIDs.isEmpty)
+        XCTAssertNotNil(store.item(id: id)?.snoozedUntil)
+    }
+
+    @MainActor
+    func testWorkbenchAndDockedEditorUseSameActiveWithinWindowMaterial() async throws {
+        _ = NSApplication.shared
+        let (store, defaults, suite) = try makeStore(alertCoordinator: AlertSpy())
+        let launcher = StrongReminderWindowLauncher(store: store)
+        let host = NSHostingController(rootView: WorkbenchSurface(keepsActiveAppearance: true))
+        let parent = NSWindow(contentViewController: host)
+        parent.isReleasedWhenClosed = false
+        parent.setContentSize(NSSize(width: 920, height: 720))
+        defer {
+            launcher.closeWindow()
+            parent.close()
+            store.stop()
+            defaults.removePersistentDomain(forName: suite)
+        }
+        launcher.showWindow(attachedTo: parent)
+        try await Task.sleep(for: .milliseconds(100))
+        parent.contentView?.layoutSubtreeIfNeeded()
+        launcher.editorWindow?.contentView?.layoutSubtreeIfNeeded()
+        let mainMaterial = try XCTUnwrap(findMaterial(in: parent.contentView))
+        let editorMaterial = try XCTUnwrap(findMaterial(in: launcher.editorWindow?.contentView))
+        XCTAssertEqual(mainMaterial.material, editorMaterial.material)
+        XCTAssertEqual(mainMaterial.blendingMode, .withinWindow)
+        XCTAssertEqual(editorMaterial.blendingMode, .withinWindow)
+        XCTAssertEqual(mainMaterial.state, .active)
+        XCTAssertEqual(editorMaterial.state, .active)
+    }
+
+    @MainActor
+    private func findMaterial(in view: NSView?) -> NSVisualEffectView? {
+        guard let view else { return nil }
+        if let material = view as? NSVisualEffectView { return material }
+        for child in view.subviews {
+            if let material = findMaterial(in: child) { return material }
+        }
+        return nil
+    }
+
+    private var calendar: Calendar {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        return calendar
+    }
+
+    private func date(_ year: Int = 2026, _ month: Int = 11, _ day: Int = 26,
+                      _ hour: Int = 10, _ minute: Int = 0) -> Date {
+        calendar.date(from: DateComponents(year: year, month: month, day: day, hour: hour, minute: minute))!
+    }
+
+    @MainActor
+    private final class AlertSpy: StrongReminderAlertPresenting {
+        var presentations: [Set<UUID>] = []
+        var latestActiveIDs: Set<UUID> = []
+        func present(store: StrongReminderStore) { presentations.append(store.activeIDs) }
+        func refresh(store: StrongReminderStore) { latestActiveIDs = store.activeIDs }
+    }
+
+    @MainActor
+    private final class ToneSpy: ReminderTonePlaying {
+        var isRinging = false
+        func startRinging() { isRinging = true }
+        func stopRinging() { isRinging = false }
+    }
+
+    @MainActor
+    private func makeStore(alertCoordinator: any StrongReminderAlertPresenting) throws
+        -> (store: StrongReminderStore, defaults: UserDefaults, suite: String) {
+        let suite = "StrongReminderTests.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        return (StrongReminderStore(defaults: defaults, storageKey: "items", alertCoordinator: alertCoordinator),
+                defaults, suite)
+    }
+
+    @MainActor
+    private func addScheduledItem(to store: StrongReminderStore, at due: Date) throws -> UUID {
+        let id = store.add()
+        var item = try XCTUnwrap(store.item(id: id))
+        item.title = "到点闹钟测试"
+        item.hasDate = true
+        item.hasTime = true
+        item.date = due
+        store.update(item)
+        return id
+    }
+
+    @MainActor
+    private func waitForAlarm(in store: StrongReminderStore, id: UUID) async throws {
+        let deadline = Date().addingTimeInterval(5)
+        while !store.activeIDs.contains(id), Date() < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertTrue(store.activeIDs.contains(id), "后台调度应自动触发，不需要手动调用到期检查")
+    }
+
+    @MainActor
+    func testStartImmediatelyPresentsPersistedOverdueItemsWithoutEditor() throws {
+        let spy = AlertSpy()
+        let (store, defaults, suite) = try makeStore(alertCoordinator: spy)
+        defer { store.stop(); defaults.removePersistentDomain(forName: suite) }
+        let id = try addScheduledItem(to: store, at: Date().addingTimeInterval(-60))
+        // Restore after persistence, as a new app process would do.
+        let launched = StrongReminderStore(defaults: defaults, storageKey: "items", alertCoordinator: spy)
+        defer { launched.stop() }
+        XCTAssertFalse(launched.isRunning)
+        launched.start()
+        XCTAssertTrue(launched.isRunning)
+        XCTAssertEqual(spy.presentations, [[id]])
+        launched.start()
+        XCTAssertEqual(spy.presentations.count, 1, "多窗口/页面启动不得重复弹出")
+    }
+
+    @MainActor
+    func testRunningClockAutomaticallyPresentsFutureItemAndStopsAfterCompletion() async throws {
+        let spy = AlertSpy()
+        let (store, defaults, suite) = try makeStore(alertCoordinator: spy)
+        defer { store.stop(); defaults.removePersistentDomain(forName: suite) }
+        store.start()
+        let id = try addScheduledItem(to: store, at: Date().addingTimeInterval(1.2))
+        XCTAssertTrue(spy.presentations.isEmpty)
+        try await waitForAlarm(in: store, id: id)
+        XCTAssertEqual(spy.presentations, [[id]])
+        store.setCompleted(id: id, completed: true)
+        try await Task.sleep(for: .milliseconds(1100))
+        XCTAssertTrue(store.activeIDs.isEmpty)
+        XCTAssertTrue(spy.latestActiveIDs.isEmpty)
+        XCTAssertEqual(spy.presentations.count, 1)
+    }
+
+    @MainActor
+    func testSavingPastTimeWhileClockRunsPresentsImmediately() throws {
+        let spy = AlertSpy()
+        let (store, defaults, suite) = try makeStore(alertCoordinator: spy)
+        defer { store.stop(); defaults.removePersistentDomain(forName: suite) }
+        store.start()
+        let id = try addScheduledItem(to: store, at: Date().addingTimeInterval(-1))
+        XCTAssertEqual(spy.presentations, [[id]])
+    }
+
+    @MainActor
+    func testStoppedClockDoesNotFireAndRestartCatchesUp() async throws {
+        let spy = AlertSpy()
+        let (store, defaults, suite) = try makeStore(alertCoordinator: spy)
+        defer { store.stop(); defaults.removePersistentDomain(forName: suite) }
+        let id = try addScheduledItem(to: store, at: Date().addingTimeInterval(0.3))
+        store.start()
+        store.stop()
+        try await Task.sleep(for: .milliseconds(1200))
+        XCTAssertFalse(store.isRunning)
+        XCTAssertTrue(spy.presentations.isEmpty)
+        store.start()
+        XCTAssertEqual(spy.presentations, [[id]])
+    }
+
+    @MainActor
+    func testRealAlarmWindowAppearsAutomaticallyAndCloseSnoozesThenRealerts() async throws {
+        _ = NSApplication.shared
+        let tone = ToneSpy()
+        let coordinator = StrongReminderAlertCoordinator(tonePlayer: tone)
+        let (store, defaults, suite) = try makeStore(alertCoordinator: coordinator)
+        defer { store.stop(); defaults.removePersistentDomain(forName: suite) }
+        store.start()
+        let id = try addScheduledItem(to: store, at: Date().addingTimeInterval(1.2))
+        XCTAssertNil(coordinator.window)
+        try await waitForAlarm(in: store, id: id)
+        let window = try XCTUnwrap(coordinator.window)
+        XCTAssertTrue(window.isVisible)
+        XCTAssertEqual(window.level, .modalPanel)
+        XCTAssertTrue(window.collectionBehavior.contains(.canJoinAllSpaces))
+        XCTAssertTrue(window.collectionBehavior.contains(.fullScreenAuxiliary))
+        XCTAssertFalse(window.hidesOnDeactivate)
+        XCTAssertTrue(tone.isRinging)
+        try await Task.sleep(for: .milliseconds(1100))
+        XCTAssertTrue(window.isVisible, "闹钟不得像随机闹钟一样自动超时关闭")
+        XCTAssertTrue(tone.isRinging)
+        window.performClose(nil)
+        XCTAssertNil(coordinator.window)
+        XCTAssertFalse(tone.isRinging)
+        let snoozedUntil = try XCTUnwrap(store.item(id: id)?.snoozedUntil)
+        XCTAssertGreaterThan(snoozedUntil, Date().addingTimeInterval(290))
+        store.checkDueItems(at: snoozedUntil.addingTimeInterval(-1))
+        XCTAssertNil(coordinator.window)
+        store.checkDueItems(at: snoozedUntil)
+        XCTAssertTrue(coordinator.window?.isVisible == true)
+        XCTAssertTrue(tone.isRinging)
+        store.setCompleted(id: id, completed: true)
+        XCTAssertNil(coordinator.window)
+        XCTAssertFalse(tone.isRinging)
+    }
+
+    @MainActor
+    func testHiddenOrExternallyClosedAlarmIsRecoveredWithoutNewDueID() throws {
+        _ = NSApplication.shared
+        let tone = ToneSpy()
+        let coordinator = StrongReminderAlertCoordinator(tonePlayer: tone)
+        let (store, defaults, suite) = try makeStore(alertCoordinator: coordinator)
+        defer { store.stop(); defaults.removePersistentDomain(forName: suite) }
+        let id = try addScheduledItem(to: store, at: Date().addingTimeInterval(-1))
+        store.start()
+        let window = try XCTUnwrap(coordinator.window)
+        window.orderOut(nil)
+        store.checkDueItems()
+        XCTAssertTrue(window.isVisible)
+        XCTAssertTrue(coordinator.window === window)
+        window.close()
+        XCTAssertNil(coordinator.window)
+        XCTAssertFalse(tone.isRinging)
+        XCTAssertEqual(store.activeIDs, [id])
+        store.checkDueItems()
+        XCTAssertTrue(coordinator.window?.isVisible == true)
+        XCTAssertFalse(coordinator.window === window)
+        XCTAssertTrue(tone.isRinging)
+    }
+
+    @MainActor
+    func testAlarmKeepsOtherDueItemsAndHonorsContinuousRingingSetting() throws {
+        _ = NSApplication.shared
+        let tone = ToneSpy()
+        let coordinator = StrongReminderAlertCoordinator(tonePlayer: tone)
+        let (store, defaults, suite) = try makeStore(alertCoordinator: coordinator)
+        defer { store.stop(); defaults.removePersistentDomain(forName: suite) }
+        let first = try addScheduledItem(to: store, at: Date().addingTimeInterval(-2))
+        let second = try addScheduledItem(to: store, at: Date().addingTimeInterval(-1))
+        store.start()
+        XCTAssertEqual(store.activeIDs, [first, second])
+        let window = try XCTUnwrap(coordinator.window)
+        store.setCompleted(id: first, completed: true)
+        XCTAssertTrue(coordinator.window === window)
+        XCTAssertTrue(tone.isRinging)
+        var item = try XCTUnwrap(store.item(id: second))
+        item.strongAlert = false
+        store.update(item)
+        XCTAssertTrue(window.isVisible)
+        XCTAssertFalse(tone.isRinging)
+        item.strongAlert = true
+        store.update(item)
+        XCTAssertTrue(tone.isRinging)
+        store.delete(id: second)
+        XCTAssertNil(coordinator.window)
+        XCTAssertFalse(tone.isRinging)
+    }
+
+    func testShortcutSetsBothDateAndTimeAtMinutePrecision() {
+        var item = StrongReminderItem()
+        item.title = "下周开会"
+        item.notes = "带上材料"
+        item.priority = .high
+        item.repetition = .weekly
+        item.isFlagged = true
+        item.snoozedUntil = date().addingTimeInterval(300)
+        item.recurrenceAnchor = date()
+        item.setReminderDateTime(date(2026, 12, 3, 18, 30).addingTimeInterval(47), calendar: calendar)
+        XCTAssertTrue(item.hasDate)
+        XCTAssertTrue(item.hasTime)
+        XCTAssertEqual(item.dueDate(calendar: calendar), date(2026, 12, 3, 18, 30))
+        XCTAssertEqual(item.title, "下周开会")
+        XCTAssertEqual(item.notes, "带上材料")
+        XCTAssertEqual(item.priority, .high)
+        XCTAssertEqual(item.repetition, .weekly)
+        XCTAssertTrue(item.isFlagged)
+        XCTAssertTrue(item.strongAlert)
+        XCTAssertNil(item.snoozedUntil)
+        XCTAssertNil(item.recurrenceAnchor)
+    }
+
+    func testRemovingShortcutScheduleKeepsContentButCancelsReminder() {
+        var item = StrongReminderItem()
+        item.title = "保留事项"
+        item.notes = "保留备注"
+        item.setReminderDateTime(date(), calendar: calendar)
+        item.repetition = .daily
+        item.snoozedUntil = date().addingTimeInterval(300)
+        item.clearReminderDateTime()
+        XCTAssertFalse(item.hasDate)
+        XCTAssertFalse(item.hasTime)
+        XCTAssertEqual(item.repetition, .never)
+        XCTAssertNil(item.snoozedUntil)
+        XCTAssertNil(item.dueDate(calendar: calendar))
+        XCTAssertEqual(item.title, "保留事项")
+        XCTAssertEqual(item.notes, "保留备注")
+        XCTAssertFalse(item.isDue(at: date(2026, 12, 31), calendar: calendar))
+    }
+
+    @MainActor
+    func testSavedShortcutPresentsAtExactTimeOnlyOnceAndRealertsAfterSnooze() throws {
+        let suite = "StrongReminderTests.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let spy = AlertSpy()
+        let store = StrongReminderStore(defaults: defaults, storageKey: "items", alertCoordinator: spy)
+        let id = store.add()
+        var item = try XCTUnwrap(store.item(id: id))
+        item.title = "定时弹窗"
+        item.setReminderDateTime(date(2026, 12, 3, 18, 30), calendar: calendar)
+        store.update(item)
+        let restored = StrongReminderStore(defaults: defaults, storageKey: "items", alertCoordinator: spy)
+        let fire = date(2026, 12, 3, 18, 30)
+        restored.checkDueItems(at: fire.addingTimeInterval(-1))
+        XCTAssertTrue(spy.presentations.isEmpty)
+        restored.checkDueItems(at: fire)
+        XCTAssertEqual(spy.presentations, [[id]])
+        XCTAssertEqual(restored.activeIDs, [id])
+        restored.checkDueItems(at: fire.addingTimeInterval(1))
+        XCTAssertEqual(spy.presentations.count, 1)
+        restored.snooze(ids: [id], now: fire)
+        XCTAssertTrue(spy.latestActiveIDs.isEmpty)
+        restored.checkDueItems(at: fire.addingTimeInterval(299))
+        XCTAssertEqual(spy.presentations.count, 1)
+        restored.checkDueItems(at: fire.addingTimeInterval(300))
+        XCTAssertEqual(spy.presentations.count, 2)
+        restored.setCompleted(id: id, completed: true, now: fire.addingTimeInterval(300))
+        XCTAssertTrue(spy.latestActiveIDs.isEmpty)
+        restored.checkDueItems(at: fire.addingTimeInterval(3600))
+        XCTAssertEqual(spy.presentations.count, 2)
+    }
+
+    @MainActor
+    func testRemovingOrReschedulingShortcutDoesNotTriggerOldTime() throws {
+        let suite = "StrongReminderTests.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let spy = AlertSpy()
+        let store = StrongReminderStore(defaults: defaults, storageKey: "items", alertCoordinator: spy)
+        let id = store.add()
+        var item = try XCTUnwrap(store.item(id: id))
+        item.title = "调整时间"
+        item.setReminderDateTime(date(2026, 12, 3, 10), calendar: calendar)
+        store.update(item)
+        item.setReminderDateTime(date(2026, 12, 3, 18), calendar: calendar)
+        store.update(item)
+        store.checkDueItems(at: date(2026, 12, 3, 10))
+        XCTAssertTrue(spy.presentations.isEmpty)
+        item.clearReminderDateTime()
+        store.update(item)
+        store.checkDueItems(at: date(2026, 12, 3, 18))
+        XCTAssertTrue(spy.presentations.isEmpty)
+    }
+
+    func testDateOnlyRemindsAtNine() {
+        var item = StrongReminderItem()
+        item.title = "晨间计划"
+        item.hasDate = true
+        item.date = date()
+        XCTAssertEqual(item.dueDate(calendar: calendar), date(2026, 11, 26, 9))
+        XCTAssertFalse(item.isDue(at: date(2026, 11, 26, 8), calendar: calendar))
+        XCTAssertTrue(item.isDue(at: date(), calendar: calendar))
+    }
+
+    func testUnscheduledBlankAndCompletedItemsDoNotAlert() {
+        var item = StrongReminderItem()
+        item.title = "提醒"
+        item.date = date()
+        XCTAssertFalse(item.isDue(at: date(), calendar: calendar))
+        item.hasDate = true
+        item.hasTime = true
+        item.title = " \n "
+        XCTAssertFalse(item.isDue(at: date(), calendar: calendar))
+        item.title = "提醒"
+        item.isCompleted = true
+        XCTAssertNil(item.dueDate(calendar: calendar))
+    }
+
+    func testExplicitTimeAndSnoozeTakePrecedence() {
+        var item = StrongReminderItem()
+        item.title = "开会"
+        item.hasDate = true
+        item.hasTime = true
+        item.date = date()
+        XCTAssertEqual(item.dueDate(calendar: calendar), date())
+        item.snoozedUntil = date(2026, 11, 26, 10, 5)
+        XCTAssertFalse(item.isDue(at: date(), calendar: calendar))
+        XCTAssertTrue(item.isDue(at: date(2026, 11, 26, 10, 5), calendar: calendar))
+    }
+
+    func testRepeatSkipsMissedOccurrences() {
+        XCTAssertEqual(StrongReminderRepeat.daily.nextDate(after: date(2026, 11, 20), now: date(), calendar: calendar),
+                       date(2026, 11, 27))
+        XCTAssertEqual(StrongReminderRepeat.weekly.nextDate(after: date(2026, 11, 19), now: date(), calendar: calendar),
+                       date(2026, 12, 3))
+        XCTAssertNil(StrongReminderRepeat.never.nextDate(after: date(), now: date(), calendar: calendar))
+    }
+
+    func testRepeatMonthEndAndLeapYear() {
+        XCTAssertEqual(StrongReminderRepeat.monthly.nextDate(after: date(2026, 1, 31), now: date(2026, 2, 28), calendar: calendar),
+                       date(2026, 3, 31))
+        XCTAssertEqual(StrongReminderRepeat.yearly.nextDate(after: date(2024, 2, 29), now: date(2025, 2, 28), calendar: calendar),
+                       date(2026, 2, 28))
+    }
+
+    func testDateOnlyRepeatDoesNotImmediatelyAlertAfterOverdueCompletion() throws {
+        var item = StrongReminderItem()
+        item.title = "每日计划"
+        item.hasDate = true
+        item.date = date(2026, 11, 25, 17)
+        item.repetition = .daily
+        let next = try XCTUnwrap(item.nextOccurrence(after: date(), calendar: calendar))
+        XCTAssertEqual(next.dueDate(calendar: calendar), date(2026, 11, 27, 9))
+        XCTAssertFalse(next.isDue(at: date(), calendar: calendar))
+    }
+
+    func testConsecutiveOccurrencesPreserveMonthEndAnchor() throws {
+        var item = StrongReminderItem()
+        item.hasDate = true
+        item.hasTime = true
+        item.date = date(2026, 1, 31)
+        item.repetition = .monthly
+        let february = try XCTUnwrap(item.nextOccurrence(after: item.date, calendar: calendar))
+        XCTAssertEqual(february.date, date(2026, 2, 28))
+        let march = try XCTUnwrap(february.nextOccurrence(after: february.date, calendar: calendar))
+        XCTAssertEqual(march.date, date(2026, 3, 31))
+        item.date = date(2024, 2, 29)
+        item.repetition = .yearly
+        var yearly = item
+        for year in 2025...2028 {
+            yearly = try XCTUnwrap(yearly.nextOccurrence(after: yearly.date, calendar: calendar))
+            XCTAssertEqual(yearly.date, date(year, 2, year == 2028 ? 29 : 28))
+        }
+    }
+
+    func testNextOccurrenceResetsTransientState() throws {
+        var item = StrongReminderItem()
+        item.title = "每周复盘"
+        item.notes = "保留备注"
+        item.hasDate = true
+        item.hasTime = true
+        item.date = date()
+        item.repetition = .weekly
+        item.isFlagged = true
+        item.priority = .high
+        item.isCompleted = true
+        item.snoozedUntil = date(2026, 11, 26, 10, 5)
+        let next = try XCTUnwrap(item.nextOccurrence(after: date(), calendar: calendar))
+        XCTAssertNotEqual(next.id, item.id)
+        XCTAssertEqual(next.date, date(2026, 12, 3))
+        XCTAssertEqual(next.notes, item.notes)
+        XCTAssertEqual(next.priority, .high)
+        XCTAssertTrue(next.isFlagged)
+        XCTAssertFalse(next.isCompleted)
+        XCTAssertNil(next.snoozedUntil)
+    }
+
+    @MainActor
+    func testPersistenceCompletionSnoozeAndDelete() throws {
+        let suite = "StrongReminderTests.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = StrongReminderStore(defaults: defaults, storageKey: "items")
+        let id = store.add()
+        var item = try XCTUnwrap(store.item(id: id))
+        item.title = "测试提醒"
+        item.notes = "本地保存"
+        item.hasDate = true
+        item.hasTime = true
+        item.date = date()
+        store.update(item)
+        let restored = StrongReminderStore(defaults: defaults, storageKey: "items")
+        XCTAssertEqual(restored.item(id: id), item)
+        XCTAssertEqual(restored.dueItems(at: date()).map(\.id), [id])
+        restored.snooze(ids: [id], minutes: 5, now: date())
+        XCTAssertTrue(restored.dueItems(at: date()).isEmpty)
+        XCTAssertEqual(restored.dueItems(at: date(2026, 11, 26, 10, 5)).map(\.id), [id])
+        restored.setCompleted(id: id, completed: true, now: date())
+        XCTAssertEqual(restored.pendingCount, 0)
+        XCTAssertTrue(restored.dueItems(at: date()).isEmpty)
+        restored.setCompleted(id: id, completed: false, now: date())
+        XCTAssertEqual(restored.pendingCount, 1)
+        restored.delete(id: id)
+        XCTAssertTrue(StrongReminderStore(defaults: defaults, storageKey: "items").items.isEmpty)
+    }
+
+    @MainActor
+    func testRecurringCompletionIsIdempotent() throws {
+        let suite = "StrongReminderTests.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = StrongReminderStore(defaults: defaults, storageKey: "items")
+        let id = store.add()
+        var item = try XCTUnwrap(store.item(id: id))
+        item.title = "每日提醒"
+        item.hasDate = true
+        item.hasTime = true
+        item.date = date()
+        item.repetition = .daily
+        store.update(item)
+        store.setCompleted(id: id, completed: true, now: date())
+        store.setCompleted(id: id, completed: true, now: date())
+        XCTAssertEqual(store.items.count, 2)
+        XCTAssertEqual(store.pendingCount, 1)
+        XCTAssertTrue(store.item(id: id)?.isCompleted == true)
+        let next = try XCTUnwrap(store.items.first { $0.id != id })
+        XCTAssertGreaterThan(next.date, date())
+        store.setCompleted(id: id, completed: false, now: date())
+        XCTAssertEqual(store.items.count, 1)
+        XCTAssertEqual(store.item(id: id)?.repetition, .daily)
+        store.setCompleted(id: id, completed: true, now: date())
+        XCTAssertEqual(store.items.count, 2)
+        XCTAssertEqual(store.pendingCount, 1)
+    }
+
+    @MainActor
+    func testUndoCompletionPreservesEditedSuccessorWithoutDuplicatingIt() throws {
+        let suite = "StrongReminderTests.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = StrongReminderStore(defaults: defaults, storageKey: "items")
+        let id = store.add()
+        var item = try XCTUnwrap(store.item(id: id))
+        item.title = "每日计划"
+        item.hasDate = true
+        item.hasTime = true
+        item.date = date()
+        item.repetition = .daily
+        store.update(item)
+        store.setCompleted(id: id, completed: true, now: date())
+        var successor = try XCTUnwrap(store.items.first { $0.id != id })
+        successor.notes = "为下一次单独写的备注"
+        store.update(successor)
+        store.setCompleted(id: id, completed: false, now: date())
+        XCTAssertEqual(store.items.count, 2)
+        XCTAssertEqual(store.item(id: successor.id)?.notes, successor.notes)
+        store.setCompleted(id: id, completed: true, now: date())
+        XCTAssertEqual(store.items.count, 2)
+    }
+
+    @MainActor
+    func testCorruptStorageIsNotOverwritten() throws {
+        let suite = "StrongReminderTests.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let corrupt = Data("invalid json".utf8)
+        defaults.set(corrupt, forKey: "items")
+        let store = StrongReminderStore(defaults: defaults, storageKey: "items")
+        XCTAssertNotNil(store.persistenceError)
+        store.add()
+        XCTAssertEqual(defaults.data(forKey: "items"), corrupt)
+    }
+
+    func testDockedWindowMatchesParentHeightAndRightEdge() {
+        for height: CGFloat in [720, 900, 1100] {
+            let parent = NSRect(x: -1400, y: 50, width: 920, height: height)
+            let child = StrongReminderDockLayout.childFrame(beside: parent)
+            XCTAssertEqual(child.minX, parent.maxX)
+            XCTAssertEqual(child.minY, parent.minY)
+            XCTAssertEqual(child.maxY, parent.maxY)
+            XCTAssertEqual(child.width, 440)
+        }
+    }
+
+    func testDockLayoutKeepsEditorVisibleAfterParentExpandsOrScreenShrinks() {
+        let screen = NSRect(x: -1512, y: 0, width: 1512, height: 945)
+        let parent = NSRect(x: -1512, y: 50, width: 1512, height: 720)
+        let fitted = StrongReminderDockLayout.fittedParent(parent, in: screen, childWidth: 440)
+        XCTAssertGreaterThanOrEqual(fitted.width, 920)
+        XCTAssertEqual(fitted.height, parent.height)
+        XCTAssertEqual(StrongReminderDockLayout.childFrame(beside: fitted).maxX, screen.maxX)
+        let small = NSRect(x: 0, y: 0, width: 1024, height: 768)
+        let fallback = StrongReminderDockLayout.visibleChildFrame(beside: parent, in: small, width: 360)
+        XCTAssertGreaterThanOrEqual(fallback.minX, small.minX)
+        XCTAssertLessThanOrEqual(fallback.maxX, small.maxX)
+        XCTAssertEqual(fallback.height, parent.height)
+    }
+
+    func testDockLayoutFitsPairWithoutResizingParent() {
+        let screen = NSRect(x: 0, y: 0, width: 1512, height: 945)
+        let parent = NSRect(x: 296, y: 50, width: 920, height: 720)
+        let fitted = StrongReminderDockLayout.fittedParent(parent, in: screen, childWidth: 440)
+        XCTAssertEqual(fitted.size, parent.size)
+        XCTAssertEqual(fitted.minY, parent.minY)
+        XCTAssertEqual(StrongReminderDockLayout.childFrame(beside: fitted).maxX, screen.maxX)
+        XCTAssertEqual(StrongReminderDockLayout.fittedParent(parent, in: screen, childWidth: 900), parent)
+    }
+}

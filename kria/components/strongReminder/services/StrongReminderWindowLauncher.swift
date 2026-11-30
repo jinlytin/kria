@@ -1,0 +1,309 @@
+import AppKit
+import Combine
+import SwiftUI
+
+nonisolated enum StrongReminderDockLayout {
+    static func childFrame(beside parent: NSRect, width: CGFloat = 440) -> NSRect {
+        NSRect(x: parent.maxX, y: parent.minY, width: width, height: parent.height)
+    }
+
+    static func fittedParent(_ parent: NSRect, in screen: NSRect, childWidth: CGFloat) -> NSRect {
+        guard screen.width >= 920 + childWidth else { return parent }
+        var frame = parent
+        frame.size.width = min(parent.width, screen.width - childWidth)
+        frame.origin.x = min(max(parent.minX, screen.minX), screen.maxX - frame.width - childWidth)
+        return frame
+    }
+
+    static func visibleChildFrame(beside parent: NSRect, in screen: NSRect, width: CGFloat) -> NSRect {
+        var frame = childFrame(beside: parent, width: width)
+        // Tiny displays/full screen cannot fit both panes. Keep the editor visible on the right.
+        frame.origin.x = min(max(frame.minX, screen.minX), screen.maxX - width)
+        return frame
+    }
+}
+
+@MainActor
+final class StrongReminderDetailsSession: ObservableObject {
+    @Published private(set) var selectedID: UUID?
+    @Published private(set) var entry: StrongReminderScheduleEntry?
+    @Published var draft = StrongReminderItem()
+    @Published var editorWidth: CGFloat = 440
+    private var original: StrongReminderItem?
+    private let store: StrongReminderStore
+
+    init(store: StrongReminderStore) { self.store = store }
+
+    func select(_ item: StrongReminderItem, entry: StrongReminderScheduleEntry? = nil) {
+        if selectedID != item.id {
+            commit()
+            original = item
+            draft = item
+            selectedID = item.id
+        }
+        self.entry = entry
+        if entry != nil {
+            if !draft.hasDate { draft.date = Date().addingTimeInterval(3600) }
+            draft.hasDate = true
+            if entry == .time { draft.hasTime = true }
+        }
+    }
+
+    func close() {
+        commit()
+        selectedID = nil
+        entry = nil
+        original = nil
+    }
+
+    private func commit() {
+        guard let original, let id = selectedID, var latest = store.item(id: id) else { return }
+        // A newer edit in the list wins a conflict; merge only fields unchanged since opening.
+        func merge<Value: Equatable>(_ keyPath: WritableKeyPath<StrongReminderItem, Value>) {
+            if draft[keyPath: keyPath] != original[keyPath: keyPath] &&
+                latest[keyPath: keyPath] == original[keyPath: keyPath] {
+                latest[keyPath: keyPath] = draft[keyPath: keyPath]
+            }
+        }
+        merge(\.title)
+        merge(\.notes)
+        merge(\.priority)
+        merge(\.isFlagged)
+        merge(\.strongAlert)
+        merge(\.repetition)
+        let scheduleEdited = draft.date != original.date || draft.hasDate != original.hasDate || draft.hasTime != original.hasTime
+        let scheduleUnchanged = latest.date == original.date && latest.hasDate == original.hasDate && latest.hasTime == original.hasTime
+        if scheduleEdited && scheduleUnchanged {
+            latest.date = draft.date
+            latest.hasDate = draft.hasDate
+            latest.hasTime = draft.hasDate && draft.hasTime
+            let concurrentSnooze = latest.snoozedUntil != original.snoozedUntil ? latest.snoozedUntil : nil
+            latest.snoozedUntil = nil
+            latest.recurrenceAnchor = nil
+            if !draft.hasDate { latest.repetition = .never }
+            if latest.hasDate && latest.hasTime { latest.setReminderDateTime(draft.date) }
+            if latest.hasDate { latest.snoozedUntil = concurrentSnooze }
+        }
+        if latest != store.item(id: id) { store.update(latest) }
+    }
+}
+
+nonisolated enum StrongReminderDetailsLayout {
+    static let width: CGFloat = 350
+    static let pointerWidth: CGFloat = 10
+    static let pointerHeight: CGFloat = 18
+
+    static func detailsFrame(beside editor: NSRect) -> NSRect {
+        NSRect(x: editor.maxX, y: editor.minY, width: width, height: editor.height)
+    }
+
+    static func fittedParent(_ parent: NSRect, in screen: NSRect, editorWidth: CGFloat) -> NSRect {
+        var frame = parent
+        // Preserve the workbench size. On narrow screens, keep both editing panes fully visible
+        // by moving the group left rather than overlapping or shrinking either editing pane.
+        frame.origin.x = min(max(parent.minX, screen.minX), screen.maxX - parent.width - editorWidth - width)
+        return frame
+    }
+
+    static func pointerY(source: CGRect, visibleList: CGRect, height: CGFloat) -> CGFloat? {
+        let visibleSource = source.intersection(visibleList)
+        guard !visibleSource.isNull, visibleSource.width > 0, visibleSource.height > 0 else { return nil }
+        let inset = min(pointerHeight / 2, visibleList.height / 2)
+        let y = min(max(source.midY, visibleList.minY + inset), visibleList.maxY - inset)
+        return pointerY(sourceY: y, height: height)
+    }
+
+    static func pointerY(sourceY: CGFloat, height: CGFloat) -> CGFloat {
+        let inset = min(24, height / 2)
+        return min(max(sourceY, inset), max(inset, height - inset))
+    }
+}
+
+@MainActor
+private final class StrongReminderDockedWindow: NSWindow {
+    override var canBecomeKey: Bool { true }
+    // Keep the workbench as the main window while the sidebar accepts keyboard input.
+    override var canBecomeMain: Bool { false }
+    var onRequestClose: (() -> Void)?
+    override func performClose(_ sender: Any?) {
+        if let onRequestClose { onRequestClose() } else { close() }
+    }
+}
+
+@MainActor
+final class StrongReminderWindowLauncher: NSObject, NSWindowDelegate {
+    static let shared = StrongReminderWindowLauncher()
+    private(set) var editorWindow: NSWindow?
+    private weak var workbenchWindow: NSWindow?
+    private var originalParentShadow: Bool?
+    private let store: StrongReminderStore
+    let detailsSession: StrongReminderDetailsSession
+    private var editorWidth: CGFloat = 440
+    private var syncing = false
+    private var frameBeforeDetails: NSRect?
+
+    init(store: StrongReminderStore? = nil) {
+        let store = store ?? .shared
+        self.store = store
+        detailsSession = StrongReminderDetailsSession(store: store)
+        super.init()
+    }
+
+    func isShowing(attachedTo parent: NSWindow) -> Bool {
+        workbenchWindow === parent && editorWindow != nil
+    }
+
+    func showWindow(attachedTo parent: NSWindow) {
+        store.start()
+        if editorWindow == nil {
+            let host = NSHostingController(rootView: StrongReminderEditorView(store: store,
+                detailsSession: detailsSession, onClose: { [weak self] in self?.requestClose() },
+                onDetailsChanged: { [weak self] in self?.syncFrame() }))
+            let window = StrongReminderDockedWindow(contentRect: .zero, styleMask: .borderless,
+                                                    backing: .buffered, defer: false)
+            window.onRequestClose = { [weak self] in self?.requestClose() }
+            window.contentViewController = host
+            window.title = "强力提醒"
+            // A docked editing pane is not a second floating card/titlebar.
+            window.hasShadow = false
+            window.isOpaque = false
+            window.backgroundColor = .clear
+            window.contentView?.wantsLayer = true
+            window.contentView?.layer?.backgroundColor = NSColor.clear.cgColor
+            window.isMovable = false
+            window.collectionBehavior = [.fullScreenAuxiliary]
+            window.isReleasedWhenClosed = false
+            window.delegate = self
+            editorWindow = window
+        }
+        guard let editorWindow else { return }
+        if workbenchWindow !== parent {
+            syncing = true
+            if let previous = frameBeforeDetails, let oldParent = workbenchWindow,
+               !oldParent.styleMask.contains(.fullScreen) {
+                var restored = oldParent.frame
+                restored.origin.x = previous.minX
+                oldParent.setFrame(restored, display: true)
+            }
+            frameBeforeDetails = nil
+            syncing = false
+        }
+        detach()
+        workbenchWindow = parent
+        NotificationCenter.default.post(name: .strongReminderVisibilityChanged, object: parent,
+                                        userInfo: ["isVisible": true])
+        originalParentShadow = parent.hasShadow
+        parent.hasShadow = false
+        if parent.isMiniaturized { parent.deminiaturize(nil) }
+        syncFrame()
+        parent.addChildWindow(editorWindow, ordered: .above)
+        let center = NotificationCenter.default
+        for name in [NSWindow.didMoveNotification, NSWindow.didResizeNotification,
+                     NSWindow.didChangeScreenNotification, NSWindow.didDeminiaturizeNotification,
+                     NSWindow.didEnterFullScreenNotification, NSWindow.didExitFullScreenNotification] {
+            center.addObserver(self, selector: #selector(parentGeometryChanged), name: name, object: parent)
+        }
+        center.addObserver(self, selector: #selector(parentClosed), name: NSWindow.willCloseNotification, object: parent)
+        center.addObserver(self, selector: #selector(parentMiniaturized), name: NSWindow.didMiniaturizeNotification, object: parent)
+        parent.makeKeyAndOrderFront(nil)
+        editorWindow.makeKeyAndOrderFront(nil)
+        NSApplication.shared.activate(ignoringOtherApps: true)
+    }
+
+    func closeWindow() {
+        editorWindow?.close()
+    }
+
+    private func requestClose() {
+        if detailsSession.selectedID != nil {
+            detailsSession.close()
+            syncFrame()
+        } else {
+            closeWindow()
+        }
+    }
+
+    private func detach() {
+        if let workbenchWindow {
+            NotificationCenter.default.removeObserver(self, name: nil, object: workbenchWindow)
+            if let editorWindow { workbenchWindow.removeChildWindow(editorWindow) }
+            if let originalParentShadow { workbenchWindow.hasShadow = originalParentShadow }
+            NotificationCenter.default.post(name: .strongReminderVisibilityChanged, object: workbenchWindow,
+                                            userInfo: ["isVisible": false])
+        }
+        originalParentShadow = nil
+        workbenchWindow = nil
+    }
+
+    private func syncFrame() {
+        guard !syncing, let workbenchWindow, let editorWindow else { return }
+        syncing = true
+        defer { syncing = false }
+        if detailsSession.selectedID != nil && frameBeforeDetails == nil {
+            frameBeforeDetails = workbenchWindow.frame
+        } else if detailsSession.selectedID == nil, let previous = frameBeforeDetails {
+            frameBeforeDetails = nil
+            if !workbenchWindow.styleMask.contains(.fullScreen) {
+                var restored = workbenchWindow.frame
+                restored.origin.x = previous.minX
+                workbenchWindow.setFrame(restored, display: true)
+            }
+        }
+        var frame = StrongReminderDockLayout.childFrame(beside: workbenchWindow.frame, width: editorWidth)
+        if let visibleFrame = workbenchWindow.screen?.visibleFrame {
+            editorWidth = min(440, max(360, visibleFrame.width - 920))
+            detailsSession.editorWidth = editorWidth
+            if detailsSession.selectedID != nil {
+                let fitted = StrongReminderDetailsLayout.fittedParent(workbenchWindow.frame, in: visibleFrame,
+                                                                     editorWidth: editorWidth)
+                if fitted != workbenchWindow.frame && !workbenchWindow.styleMask.contains(.fullScreen) {
+                    workbenchWindow.setFrame(fitted, display: true)
+                }
+                frame = StrongReminderDockLayout.childFrame(beside: workbenchWindow.frame, width: editorWidth)
+                // In full screen the workbench cannot move; place both editing panes together at the right.
+                frame.origin.x = min(frame.minX, visibleFrame.maxX - editorWidth - StrongReminderDetailsLayout.width)
+            } else if !workbenchWindow.styleMask.contains(.fullScreen) {
+                let fitted = StrongReminderDockLayout.fittedParent(workbenchWindow.frame, in: visibleFrame,
+                                                                  childWidth: editorWidth)
+                if fitted != workbenchWindow.frame { workbenchWindow.setFrame(fitted, display: true) }
+            }
+            if detailsSession.selectedID == nil {
+                frame = StrongReminderDockLayout.visibleChildFrame(beside: workbenchWindow.frame, in: visibleFrame,
+                                                                    width: editorWidth)
+            }
+        }
+        if detailsSession.selectedID != nil {
+            frame = frame.union(StrongReminderDetailsLayout.detailsFrame(beside: frame))
+        }
+        if editorWindow.frame != frame { editorWindow.setFrame(frame, display: true) }
+    }
+
+    @objc private func parentGeometryChanged(_ notification: Notification) {
+        syncFrame()
+        if workbenchWindow?.isMiniaturized == false { editorWindow?.orderFront(nil) }
+    }
+
+    @objc private func parentMiniaturized(_ notification: Notification) {
+        editorWindow?.orderOut(nil)
+    }
+
+    @objc private func parentClosed(_ notification: Notification) {
+        editorWindow?.close()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        syncing = true
+        defer { syncing = false }
+        detailsSession.close()
+        if let previous = frameBeforeDetails, let workbenchWindow,
+           !workbenchWindow.styleMask.contains(.fullScreen) {
+            var restored = workbenchWindow.frame
+            restored.origin.x = previous.minX
+            workbenchWindow.setFrame(restored, display: true)
+        }
+        frameBeforeDetails = nil
+        detach()
+        editorWindow?.delegate = nil
+        editorWindow = nil
+    }
+}

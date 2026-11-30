@@ -4,18 +4,24 @@ private enum RandomClockStyle {
     static let accent = Color(red: 0.28, green: 0.62, blue: 0.85)
 }
 
+struct RandomClockWorkbenchIcon: View {
+    var body: some View {
+        WorkbenchIconTile(accent: RandomClockStyle.accent) { scale in
+            Image(systemName: "alarm.fill")
+                .font(.system(size: WorkbenchIconMetrics.symbolSize * scale, weight: .semibold))
+                .foregroundStyle(RandomClockStyle.accent)
+        }
+    }
+}
+
 struct RandomClockCardView: View {
     @ObservedObject var randomClockViewModel: RandomClockViewModel
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack(spacing: 12) {
-                Image(systemName: "alarm.fill")
-                    .font(.system(size: 20, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .frame(width: 38, height: 38)
-                    .background(RandomClockStyle.accent, in: RoundedRectangle(cornerRadius: 8))
-                    .frame(width: 44, height: 44)
+                RandomClockWorkbenchIcon()
+                    .frame(width: WorkbenchIconMetrics.size, height: WorkbenchIconMetrics.size)
                     .accessibilityLabel("随机闹钟")
 
                 VStack(alignment: .leading, spacing: 2) {
@@ -111,25 +117,13 @@ struct RandomClockCardView: View {
 
 struct RandomClockReminderPopupView: View {
     let onConfirmDismiss: () -> Void
-    @State private var shouldSwing = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Spacer()
 
-                Image(systemName: "alarm.fill")
-                    .font(.system(size: 108, weight: .bold))
-                    .foregroundStyle(RandomClockStyle.accent)
-                    .rotationEffect(.degrees(shouldSwing ? 14 : -14))
-                    .offset(x: shouldSwing ? 20 : -20)
-                    .animation(
-                        .easeInOut(duration: 0.18).repeatForever(autoreverses: true),
-                        value: shouldSwing
-                    )
-                    .onAppear {
-                        shouldSwing = true
-                    }
+                ReminderRingingIcon(accent: RandomClockStyle.accent)
 
                 Spacer()
             }
@@ -152,5 +146,23 @@ struct RandomClockReminderPopupView: View {
         .padding(20)
         .frame(width: 400)
         .tint(RandomClockStyle.accent)
+    }
+}
+
+struct ReminderRingingIcon: View {
+    var accent: Color
+    @State private var shouldSwing = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        Image(systemName: "alarm.fill")
+            .font(.system(size: 108, weight: .bold))
+            .foregroundStyle(accent)
+            .rotationEffect(.degrees(reduceMotion ? 0 : (shouldSwing ? 14 : -14)))
+            .offset(x: reduceMotion ? 0 : (shouldSwing ? 20 : -20))
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.18).repeatForever(autoreverses: true),
+                       value: shouldSwing)
+            .onAppear { shouldSwing = true }
+            .accessibilityHidden(true)
     }
 }

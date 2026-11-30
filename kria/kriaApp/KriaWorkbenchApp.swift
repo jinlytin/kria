@@ -89,6 +89,10 @@ private final class BatchAccessApplicationDelegate: NSObject, NSApplicationDeleg
 #else
 @main
 struct KriaWorkbenchApp: App {
+    init() {
+        StrongReminderStore.shared.start()
+    }
+
     var body: some Scene {
         WindowGroup("Kria 工作台") {
             WorkbenchView()

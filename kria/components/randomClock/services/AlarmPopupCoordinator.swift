@@ -108,8 +108,16 @@ private final class RandomClockReminderWindowDelegate: NSObject, NSWindowDelegat
 }
 
 @MainActor
-private final class RandomClockReminderTonePlayer {
+protocol ReminderTonePlaying: AnyObject {
+    func startRinging()
+    func stopRinging()
+}
+
+@MainActor
+final class RandomClockReminderTonePlayer: ReminderTonePlaying {
     private var ringTask: Task<Void, Never>?
+
+    deinit { ringTask?.cancel() }
 
     func startRinging() {
         guard ringTask == nil else { return }
@@ -117,7 +125,8 @@ private final class RandomClockReminderTonePlayer {
         ringTask = Task {
             while !Task.isCancelled {
                 NSSound.beep()
-                try? await Task.sleep(for: .milliseconds(900))
+                do { try await Task.sleep(for: .milliseconds(900)) }
+                catch { break }
             }
         }
     }

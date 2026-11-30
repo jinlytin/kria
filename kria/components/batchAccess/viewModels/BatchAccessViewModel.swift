@@ -1,6 +1,10 @@
 import Combine
 import Foundation
 
+enum BatchResponseTab: String, CaseIterable {
+    case body = "Body", headers = "Headers", history = "批量记录"
+}
+
 struct BatchRequestDocument: Identifiable {
     var id = UUID()
     var name = ""
@@ -9,6 +13,7 @@ struct BatchRequestDocument: Identifiable {
     var parseError: String?
     var records: [BatchAccessRecord] = []
     var selectedResponseID: UUID?
+    var responseTab: BatchResponseTab = .body
     var isRunning = false
     var isStopping = false
     var runID: UUID?
@@ -211,6 +216,7 @@ final class BatchAccessViewModel: ObservableObject {
         let runID = UUID()
         requests[index].records = []
         requests[index].selectedResponseID = nil
+        if batch { requests[index].responseTab = .history }
         requests[index].isRunning = true
         requests[index].isStopping = false
         requests[index].runID = runID
@@ -241,6 +247,7 @@ final class BatchAccessViewModel: ObservableObject {
     func selectResponse(_ id: UUID, recordID: UUID) {
         guard let index = requests.firstIndex(where: { $0.id == id }) else { return }
         requests[index].selectedResponseID = recordID
+        requests[index].responseTab = .body
     }
 
     func shutdown() {
@@ -302,6 +309,7 @@ final class BatchAccessViewModel: ObservableObject {
               let recordIndex = requests[index].records.firstIndex(where: { $0.id == recordID }) else { return }
         requests[index].records[recordIndex].finishedAt = Date()
         requests[index].records[recordIndex].result = response.wasCancelled ? "请求已取消" : response.body
+        requests[index].records[recordIndex].responseSummary = response.wasCancelled ? "请求已取消" : response.summary
         requests[index].records[recordIndex].responseHeaders = response.headers
         requests[index].records[recordIndex].httpStatus = response.httpStatus
         requests[index].records[recordIndex].duration = response.duration

@@ -10,6 +10,7 @@ struct CurlExecutionResponse: Sendable {
     var duration: TimeInterval
     var byteCount: Int
     var wasCancelled: Bool
+    var summary = ""
 }
 
 enum CurlCommandRunner {
@@ -29,6 +30,8 @@ enum CurlCommandRunner {
                     var response = execute(arguments: arguments, state: state)
                     response.wasCancelled = state.finish()
                     response.duration = ProcessInfo.processInfo.systemUptime - startedAt
+                    // Prepare once off the main actor, without adding formatting time to request duration.
+                    response.summary = BatchResponseSummary.text(response.body)
                     continuation.resume(returning: response)
                 }
             }

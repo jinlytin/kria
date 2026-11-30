@@ -1,13 +1,9 @@
 import SwiftUI
 
-private enum ResponseTab: String, CaseIterable {
-    case body = "Body", headers = "Headers", history = "批量记录"
-}
-
 struct BatchResponseView: View {
     @ObservedObject var viewModel: BatchAccessViewModel
     let document: BatchRequestDocument
-    @State private var tab: ResponseTab = .body
+    private var tab: BatchResponseTab { document.responseTab }
     @State private var pretty = true
     @State private var jsonDocument: JSONResponseDocument?
     @State private var jsonRows: [JSONResponseRow] = []
@@ -51,8 +47,8 @@ struct BatchResponseView: View {
             .padding(.horizontal, 14).padding(.vertical, 12)
             Divider()
             HStack(spacing: 16) {
-                ForEach(ResponseTab.allCases, id: \.self) { item in
-                    Button { tab = item } label: {
+                ForEach(BatchResponseTab.allCases, id: \.self) { item in
+                    Button { viewModel.updateDocument(document.id, \.responseTab, value: item) } label: {
                         Text(item.rawValue)
                             .font(.system(size: 11, weight: tab == item ? .semibold : .regular))
                             .foregroundStyle(tab == item ? Color.primary : .secondary)
@@ -185,7 +181,7 @@ struct BatchResponseView: View {
 
     private struct ResponseEditorIdentity: Hashable {
         let recordID: UUID
-        let tab: ResponseTab
+        let tab: BatchResponseTab
         let pretty: Bool
     }
 
@@ -200,9 +196,9 @@ struct BatchResponseView: View {
             HStack {
                 Text("序号").frame(width: 40, alignment: .leading)
                 Text("开始时间").frame(width: 75, alignment: .leading)
-                Text("状态").frame(width: 60, alignment: .leading)
+                Text("HTTP").frame(width: 60, alignment: .leading)
                 Text("耗时").frame(width: 65, alignment: .leading)
-                Text("响应预览").frame(maxWidth: .infinity, alignment: .leading)
+                Text("结果摘要").frame(maxWidth: .infinity, alignment: .leading)
             }.font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)
                 .padding(.horizontal, 14).padding(.vertical, 8)
                 .background(Color(nsColor: .controlBackgroundColor))
@@ -211,21 +207,21 @@ struct BatchResponseView: View {
                     ForEach(document.records.sorted { $0.sequence < $1.sequence }) { record in
                         Button {
                             viewModel.selectResponse(document.id, recordID: record.id)
-                            tab = .body
                         } label: {
                             HStack(spacing: 8) {
                                 Text("\(record.sequence)").frame(width: 32, alignment: .leading)
                                 Text(record.startedAt.formatted(date: .omitted, time: .standard))
                                     .frame(width: 67, alignment: .leading)
                                 Text(record.httpStatus.map(String.init) ?? (record.finishedAt == nil ? "…" : "失败"))
-                                    .foregroundStyle(record.isFailure ? .red : .green)
+                                    .foregroundStyle(record.finishedAt == nil ? Color.secondary : (record.isFailure ? .red : .green))
                                     .frame(width: 52, alignment: .leading)
                                 Text(record.finishedAt == nil ? "…" : String(format: "%.0f ms", record.duration * 1000))
                                     .frame(width: 57, alignment: .leading)
-                                Text(record.result.isEmpty ? "（无响应体）" : record.result)
+                                Text(record.resultPreview)
                                     .lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                                    .help(record.resultPreview)
                             }
-                            .font(.system(size: 10, design: .monospaced))
+                            .font(.system(size: 11, design: .monospaced))
                             .padding(.horizontal, 14).padding(.vertical, 9)
                             .contentShape(Rectangle())
                             .background(record.sequence.isMultiple(of: 2) ? Color(nsColor: .controlBackgroundColor).opacity(0.5) : .clear)

@@ -260,6 +260,274 @@ nonisolated final class CustomsPresentationTests: XCTestCase {
         XCTAssertFalse(command.contains("--data-binary"))
     }
 
+    // Synthetic capture data only: never store real cookies, signatures or fingerprints in fixtures.
+    private func batchImportTransaction() -> CustomsTransaction {
+        let fingerprint = String(repeating: "Abc123+/xyz==", count: 512)
+        let body = "{\"actionCode\":1001,\"appVersion\":\"12.63.400\",\"wxOpenId\":\"\",\"mtFingerprint\":\"\(fingerprint)\"}"
+        var transaction = completedTransaction(body: Data(body.utf8))
+        transaction.url = "https://example.test/playcenter/common/v1/doaction?isMini=0&ctype=mtiphone&gSource=&pageVersion=76800&encoded=a%2Bb%2Fc%3D&flag"
+        transaction.requestHeaders = [
+            CustomsHeader(name: "Host", value: "example.test"),
+            CustomsHeader(name: "Content-Type", value: "application/json"),
+            CustomsHeader(name: "Accept", value: "application/json, text/plain, */*"),
+            CustomsHeader(name: "dj-token", value: "synthetic-token+/=="),
+            CustomsHeader(name: "Accept-Language", value: "zh-CN,zh-Hans;q=0.9"),
+            CustomsHeader(name: "Accept-Encoding", value: "gzip, deflate, br"),
+            CustomsHeader(name: "User-Agent", value: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) Mobile/15E148"),
+            CustomsHeader(name: "mtgsig", value: "{\"a0\":\"3.0\",\"a5\":\"\(fingerprint)\",\"a6\":0}"),
+            CustomsHeader(name: "Cookie", value: "token=synthetic; uuid=example; empty=; _lx_utm=utm_source%3DAlpha")
+        ]
+        return transaction
+    }
+
+    @MainActor
+    func testCapturedCurlImportsIntoBatchAccessWithLongHeadersBodyAndBlankLines() throws {
+        let transaction = batchImportTransaction()
+        let command = try XCTUnwrap(transaction.curl()).replacingOccurrences(of: "\\\n", with: "\\\n\n")
+        let request = try CurlRequestParser.parse(command)
+        XCTAssertEqual(request.method, "POST")
+        XCTAssertTrue(request.usesCustomMethod)
+        XCTAssertEqual(request.url, transaction.url)
+        XCTAssertEqual(request.query.first { $0.key == "gSource" }?.value, "")
+        XCTAssertEqual(request.query.first { $0.key == "encoded" }?.value, "a+b/c=")
+        XCTAssertFalse(try XCTUnwrap(request.query.first { $0.key == "flag" }).hasEquals)
+        XCTAssertEqual(request.bodyMode, .raw)
+        XCTAssertEqual(request.body, String(data: transaction.requestBody, encoding: .utf8))
+        XCTAssertEqual(request.headers.map(\.key), transaction.requestHeaders.map(\.name))
+        XCTAssertEqual(request.headers.map(\.value), transaction.requestHeaders.map(\.value))
+        XCTAssertEqual(request.extraArguments, ["--disable", "--globoff", "--path-as-is"])
+        XCTAssertEqual(request.arguments.first, "--disable")
+        XCTAssertTrue(request.arguments.contains("--globoff"))
+        XCTAssertTrue(request.arguments.contains("--path-as-is"))
+        XCTAssertTrue(request.arguments.contains(request.body))
+        XCTAssertFalse(request.arguments.contains("@-"))
+
+        let normalized = try CurlRequestParser.parse(request.curl)
+        XCTAssertEqual(normalized.url, request.url)
+        XCTAssertEqual(normalized.method, request.method)
+        XCTAssertEqual(normalized.body, request.body)
+        XCTAssertEqual(normalized.headers.map(\.value), request.headers.map(\.value))
+        XCTAssertEqual(normalized.extraArguments, request.extraArguments)
+    }
+
+    @MainActor
+    func testBatchCurlImportAcceptsDisableShortAliasAndFlagClustersWithoutEatingURL() throws {
+        for options in ["--disable --globoff --path-as-is", "-q -g --path-as-is", "-qgsSL", "--disable -q --disable"] {
+            let request = try CurlRequestParser.parse("curl \(options) 'https://example.test/a'")
+            XCTAssertEqual(request.url, "https://example.test/a")
+            XCTAssertEqual(request.method, "GET")
+            XCTAssertEqual(request.arguments.first, "--disable")
+            XCTAssertEqual(request.arguments.filter { $0 == "--disable" }.count, 1)
+            XCTAssertEqual(Array(try CurlRequestParser.tokenize(request.curl).prefix(2)), ["curl", "--disable"])
+            XCTAssertEqual(try CurlRequestParser.parse(request.curl).url, request.url)
+        }
+    }
+
+    @MainActor
+    func testBatchCurlImportPreservesQuotedNewlinesAndAcceptsCRLFContinuations() throws {
+        let transaction = batchImportTransaction()
+        let command = try XCTUnwrap(transaction.curl())
+        for continuation in ["\\\n\n", "\\\r\n\r\n", "\\  \t\n\n"] {
+            let request = try CurlRequestParser.parse(command.replacingOccurrences(of: "\\\n", with: continuation))
+            XCTAssertEqual(request.url, transaction.url)
+            XCTAssertEqual(request.body, String(data: transaction.requestBody, encoding: .utf8))
+        }
+        let body = "中文 'body'\nline\r\nnext"
+        let request = try CurlRequestParser.parse("curl --disable 'https://example.test' --data-binary \(CurlRequest.quote(body))")
+        XCTAssertEqual(request.body, body)
+        XCTAssertEqual(try CurlRequestParser.parse(request.curl).body, body)
+    }
+
+    @MainActor
+    func testBatchCurlImportStillRejectsUnsafeOptionsFilesAndShellEvaluation() {
+        for command in [
+            "curl --disable=true 'https://example.test'",
+            "curl --globoff=true 'https://example.test'",
+            "curl --path-as-is=true 'https://example.test'",
+            "curl --disable --config '/tmp/config' 'https://example.test'",
+            "curl --disable 'https://example.test' --output '/tmp/output'",
+            "curl --disable 'https://example.test' --data-binary '@file'",
+            "curl --disable 'https://example.test' -H '@headers'",
+            "curl --disable 'https://example.test'; touch /tmp/file",
+            "curl --disable 'https://example.test' | sh",
+            "curl --disable \"$(whoami)\"",
+            "curl --disable 'https://example.test' 'https://other.test'"
+        ] {
+            XCTAssertThrowsError(try CurlRequestParser.parse(command), command)
+        }
+    }
+
+    @MainActor
+    func testBatchAccessImportCreatesIdleDocumentWithoutSendingRequest() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("kria-import-tests-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = BatchAccessViewModel(storageURL: directory.appendingPathComponent("requests.json"))
+        let command = try XCTUnwrap(batchImportTransaction().curl())
+        let id = try model.addRequest(curl: command)
+        let document = try XCTUnwrap(model.selectedDocument)
+        XCTAssertEqual(document.id, id)
+        XCTAssertEqual(document.curlText, command)
+        XCTAssertNil(document.parseError)
+        XCTAssertFalse(document.isRunning)
+        XCTAssertNil(document.runID)
+        XCTAssertTrue(document.records.isEmpty)
+        model.updateRequest(id, \.body, value: "{\"edited\":true}")
+        let edited = try XCTUnwrap(model.selectedDocument)
+        XCTAssertNil(edited.parseError)
+        XCTAssertEqual(try CurlRequestParser.parse(edited.curlText).body, "{\"edited\":true}")
+        XCTAssertEqual(edited.request.arguments.first, "--disable")
+    }
+
+    @MainActor
+    func testBatchExecutionSelectsHistoryImmediatelyAndKeepsManualTabChanges() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("kria-response-tests-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = BatchAccessViewModel(storageURL: directory.appendingPathComponent("requests.json"))
+        let id = try model.addRequest(curl: "curl 'https://example.test/request'")
+        let otherID = try model.addRequest(curl: "curl 'https://example.test/other'")
+        model.updateDocument(id, \.requestsPerSecondText, value: "1")
+        model.updateDocument(id, \.durationText, value: "1")
+        model.updateDocument(id, \.responseTab, value: BatchResponseTab.headers)
+        model.start(id, batch: true)
+        let started = try XCTUnwrap(model.requests.first { $0.id == id })
+        XCTAssertTrue(started.isRunning)
+        XCTAssertEqual(started.responseTab, .history, "即使批量计划只有一次，也应在启动时立刻切到记录，不等待响应")
+        XCTAssertTrue(started.records.isEmpty)
+        XCTAssertEqual(model.requests.first { $0.id == otherID }?.responseTab, .body)
+        // Cancel before yielding the main actor: no request task can dispatch a network call.
+        model.stop(id)
+        model.updateDocument(id, \.responseTab, value: BatchResponseTab.headers)
+        await model.shutdownAndWait()
+        XCTAssertEqual(model.requests.first { $0.id == id }?.responseTab, .headers,
+                       "用户手动切换后，结束与状态刷新不得强制切回记录")
+        model.start(id, batch: true)
+        XCTAssertEqual(model.requests.first { $0.id == id }?.responseTab, .history,
+                       "下一轮批量执行需要再次自动切换")
+        model.stop(id)
+        await model.shutdownAndWait()
+        XCTAssertEqual(model.requests.first { $0.id == id }?.responseTab, .history,
+                       "批量结束后保留记录展示")
+    }
+
+    @MainActor
+    func testSingleExecutionAndInvalidBatchConfigurationDoNotChangeResponseTab() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("kria-response-tests-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = BatchAccessViewModel(storageURL: directory.appendingPathComponent("requests.json"))
+        let id = try model.addRequest(curl: "curl 'https://example.test/request'")
+        model.updateDocument(id, \.responseTab, value: BatchResponseTab.headers)
+        model.updateDocument(id, \.requestsPerSecondText, value: "0")
+        model.start(id, batch: true)
+        XCTAssertEqual(model.selectedDocument?.responseTab, .headers)
+        XCTAssertFalse(model.selectedDocument?.isRunning ?? true)
+        XCTAssertNil(model.selectedDocument?.runID)
+        XCTAssertTrue(model.selectedDocument?.hasError ?? false)
+        model.start(id, batch: false)
+        XCTAssertTrue(model.selectedDocument?.isRunning ?? false)
+        XCTAssertEqual(model.selectedDocument?.responseTab, .headers, "单次发送保持原来的页签行为")
+        model.stop(id)
+        await model.shutdownAndWait()
+        model.updateCurl(id, value: "curl --unsupported-option 'https://example.test'")
+        model.start(id, batch: true)
+        XCTAssertEqual(model.selectedDocument?.responseTab, .headers)
+        XCTAssertFalse(model.selectedDocument?.isRunning ?? true)
+        await model.shutdownAndWait()
+    }
+
+    @MainActor
+    func testSelectingBatchRecordShowsBodyAndTabsAreScopedToEachRequest() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("kria-response-tests-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = BatchAccessViewModel(storageURL: directory.appendingPathComponent("requests.json"))
+        defer { model.shutdown() }
+        let id = try model.addRequest(curl: "curl 'https://example.test/request'")
+        let otherID = try model.addRequest(curl: "curl 'https://example.test/other'")
+        let record = BatchAccessRecord(id: UUID(), sequence: 1, startedAt: Date(),
+                                       finishedAt: Date(), result: "{\"ok\":true}", httpStatus: 200)
+        model.updateDocument(id, \.records, value: [record])
+        model.updateDocument(id, \.responseTab, value: BatchResponseTab.history)
+        model.selectResponse(id, recordID: record.id)
+        XCTAssertEqual(model.requests.first { $0.id == id }?.responseTab, .body)
+        XCTAssertEqual(model.requests.first { $0.id == id }?.selectedResponse?.result, record.result)
+        model.updateDocument(id, \.responseTab, value: BatchResponseTab.history)
+        model.selectedID = otherID
+        XCTAssertEqual(model.selectedDocument?.responseTab, .body)
+        model.selectedID = id
+        XCTAssertEqual(model.selectedDocument?.responseTab, .history)
+    }
+
+    @MainActor
+    func testBatchResponseSummaryIsIdenticalForCompactAndPrettyJSON() {
+        let compact = #"{"code":0,"msg":"成功","data":{"assetList":[]}}"#
+        let pretty = """
+        {
+          "data": { "assetList": [] },
+          "msg": "成功",
+          "code": 0
+        }
+        """
+        let summary = "code=0 · 成功 · data: assetList=[]"
+        XCTAssertEqual(BatchResponseSummary.text(compact), summary)
+        XCTAssertEqual(BatchResponseSummary.text(pretty), summary)
+        XCTAssertEqual(BatchResponseSummary.text(#"{"code":0,"msg":"\u6210\u529f","data":{"assetList":[]}}"#), summary)
+    }
+
+    @MainActor
+    func testBatchResponseSummaryShowsBusinessFailureWithoutInferringSuccessFromHTTP200() {
+        let text = #"{"code":1001,"message":"库存不足","data":null}"#
+        let record = BatchAccessRecord(id: UUID(), sequence: 1, startedAt: Date(), finishedAt: Date(),
+                                       result: text, httpStatus: 200)
+        XCTAssertTrue(record.resultPreview.contains("code=1001 · 库存不足"))
+        XCTAssertEqual(record.result, text, "摘要不得改写原始响应")
+        XCTAssertEqual(record.httpStatus, 200, "HTTP 状态和业务结果必须独立展示")
+        XCTAssertEqual(BatchResponseSummary.text(#"{"success":false,"error":"denied"}"#), "success=false · denied")
+        XCTAssertEqual(BatchResponseSummary.text(#"{"statusCode":403,"errMsg":"未授权"}"#), "statusCode=403 · 未授权")
+    }
+
+    @MainActor
+    func testBatchResponseSummaryShowsBoundedDataAndPreservesNumberPrecision() {
+        XCTAssertEqual(BatchResponseSummary.text(#"{"code":0,"msg":"ok","data":{"items":[1,2,3],"total":9007199254740993}}"#),
+                       "code=0 · ok · data: items=[3 项], total=9007199254740993")
+        XCTAssertEqual(BatchResponseSummary.text(#"{"id":9007199254740993,"nested":{"a":{"b":{"c":1}}},"flag":true,"other":123}"#),
+                       "id=9007199254740993 · nested=a={1 个字段} · flag=true")
+        XCTAssertEqual(BatchResponseSummary.text("[1, 2, 3]"), "[3 项]")
+        XCTAssertEqual(BatchResponseSummary.text("[]"), "[]")
+        XCTAssertEqual(BatchResponseSummary.text("{}"), "{}")
+        XCTAssertEqual(BatchResponseSummary.text("9007199254740993"), "9007199254740993")
+    }
+
+    @MainActor
+    func testBatchResponseSummaryNormalizesWhitespaceEmptyResponsesAndLongMessages() {
+        XCTAssertEqual(BatchResponseSummary.text(" \t\r\n "), "（无响应体）")
+        XCTAssertEqual(BatchResponseSummary.text("  Bad Gateway\nupstream\t unavailable\r\n"), "Bad Gateway upstream unavailable")
+        XCTAssertEqual(BatchResponseSummary.text(#"{"msg":"first\nsecond\tthird"}"#), "first second third")
+        let longJSON = "{\"code\":500,\"msg\":\"\(String(repeating: "错误", count: 10_000))\"}"
+        let preview = BatchResponseSummary.text(longJSON)
+        XCTAssertTrue(preview.hasPrefix("code=500 · 错误"))
+        XCTAssertLessThanOrEqual(preview.count, 180)
+        XCTAssertTrue(preview.hasSuffix("…"))
+        let longText = BatchResponseSummary.text(String(repeating: "line\n", count: 100_000))
+        XCTAssertLessThanOrEqual(longText.count, 180)
+        XCTAssertFalse(longText.contains("\n"))
+        XCTAssertTrue(longText.hasSuffix("…"))
+        XCTAssertEqual(BatchResponseSummary.text("{\n invalid\n}"), "{ invalid }")
+    }
+
+    @MainActor
+    func testBatchRecordUsesPreparedSummaryAndKeepsFullBodyAvailable() {
+        let body = #"{"code":0,"msg":"成功","data":{"assetList":[]}}"#
+        var record = BatchAccessRecord(id: UUID(), sequence: 1, startedAt: Date(), result: body)
+        XCTAssertEqual(record.resultPreview, "请求中…")
+        record.finishedAt = Date()
+        XCTAssertEqual(record.resultPreview, "code=0 · 成功 · data: assetList=[]")
+        record.responseSummary = "已准备的摘要"
+        XCTAssertEqual(record.resultPreview, "已准备的摘要")
+        XCTAssertEqual(record.result, body)
+        record.responseSummary = nil
+        record.result = "请求已取消"
+        XCTAssertEqual(record.resultPreview, "请求已取消")
+    }
+
     func testCurlFailedResponseCannotBeCopied() {
         var transaction = completedTransaction()
         transaction.error = "response read failed"

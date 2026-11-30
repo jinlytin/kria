@@ -5,12 +5,8 @@ struct BatchAccessFeatureView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack(spacing: 12) {
-                Image(nsImage: BatchAccessIcon.image)
-                    .resizable()
-                    .renderingMode(.original)
-                    .interpolation(.high)
-                    .scaledToFit()
-                    .frame(width: 44, height: 44)
+                BatchAccessWorkbenchIcon()
+                    .frame(width: WorkbenchIconMetrics.size, height: WorkbenchIconMetrics.size)
                     .accessibilityLabel("批量访问")
                 VStack(alignment: .leading, spacing: 2) {
                     Text("批量访问").font(.system(size: 22, weight: .semibold))
@@ -30,6 +26,29 @@ struct BatchAccessFeatureView: View {
         .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Color.white.opacity(0.55), lineWidth: 1))
         .shadow(color: BatchAccessStyle.accent.opacity(0.10), radius: 18, y: 8)
         .tint(BatchAccessStyle.accent)
+    }
+}
+
+struct BatchAccessWorkbenchIcon: View {
+    var body: some View {
+        WorkbenchIconTile(accent: BatchAccessStyle.accent) { _ in
+            Canvas { context, size in
+                let scale = min(size.width, size.height) / 256
+                context.translateBy(x: 0, y: size.height)
+                context.scaleBy(x: scale, y: -scale)
+                context.stroke(Path(ellipseIn: CGRect(x: 66, y: 66, width: 124, height: 124)),
+                               with: .color(BatchAccessStyle.accent), lineWidth: 9)
+                var bolt = Path()
+                bolt.move(to: CGPoint(x: 142, y: 176))
+                for point in [CGPoint(x: 99, y: 122), CGPoint(x: 126, y: 122),
+                              CGPoint(x: 114, y: 80), CGPoint(x: 157, y: 136),
+                              CGPoint(x: 130, y: 136)] {
+                    bolt.addLine(to: point)
+                }
+                bolt.closeSubpath()
+                context.fill(bolt, with: .color(BatchAccessStyle.accent))
+            }
+        }
     }
 }
 

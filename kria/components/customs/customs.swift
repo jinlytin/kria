@@ -5,7 +5,8 @@ struct CustomsFeatureView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack(spacing: 12) {
-                Image(nsImage: CustomsIcon.image).resizable().scaledToFit().frame(width: 44, height: 44)
+                CustomsWorkbenchIcon()
+                    .frame(width: WorkbenchIconMetrics.size, height: WorkbenchIconMetrics.size)
                     .accessibilityLabel("抓包代理")
                 VStack(alignment: .leading, spacing: 2) {
                     Text("抓包代理").font(.system(size: 22, weight: .semibold))
@@ -22,6 +23,41 @@ struct CustomsFeatureView: View {
         .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Color.white.opacity(0.55), lineWidth: 1))
         .shadow(color: .cyan.opacity(0.10), radius: 18, y: 8)
         .tint(Color(red: 0.10, green: 0.48, blue: 0.62))
+    }
+}
+
+struct CustomsWorkbenchIcon: View {
+    private let accent = Color(red: 0.10, green: 0.48, blue: 0.62)
+
+    var body: some View {
+        WorkbenchIconTile(accent: accent) { _ in
+            Canvas { context, size in
+                let scale = min(size.width, size.height) / 256
+                context.translateBy(x: 0, y: size.height)
+                context.scaleBy(x: scale, y: -scale)
+                var shield = Path()
+                shield.move(to: CGPoint(x: 128, y: 198))
+                shield.addLine(to: CGPoint(x: 187, y: 175))
+                shield.addLine(to: CGPoint(x: 187, y: 116))
+                shield.addQuadCurve(to: CGPoint(x: 128, y: 58), control: CGPoint(x: 187, y: 77))
+                shield.addQuadCurve(to: CGPoint(x: 69, y: 116), control: CGPoint(x: 69, y: 77))
+                shield.addLine(to: CGPoint(x: 69, y: 175))
+                shield.closeSubpath()
+                context.stroke(shield, with: .color(accent), lineWidth: 9)
+                for (y, direction) in [(148.0, 1.0), (114.0, -1.0)] {
+                    let start = direction > 0 ? 97.0 : 159.0
+                    let end = direction > 0 ? 159.0 : 97.0
+                    var arrow = Path()
+                    arrow.move(to: CGPoint(x: start, y: y))
+                    arrow.addLine(to: CGPoint(x: end, y: y))
+                    arrow.move(to: CGPoint(x: end - direction * 13, y: y + 12))
+                    arrow.addLine(to: CGPoint(x: end, y: y))
+                    arrow.addLine(to: CGPoint(x: end - direction * 13, y: y - 12))
+                    context.stroke(arrow, with: .color(accent),
+                                   style: StrokeStyle(lineWidth: 8, lineCap: .round, lineJoin: .round))
+                }
+            }
+        }
     }
 }
 
