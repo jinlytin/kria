@@ -131,9 +131,9 @@ private final class StrongReminderDockedWindow: NSWindow {
 }
 
 @MainActor
-final class StrongReminderWindowLauncher: NSObject, NSWindowDelegate {
+final class StrongReminderWindowLauncher: NSObject, NSWindowDelegate, ObservableObject {
     static let shared = StrongReminderWindowLauncher()
-    private(set) var editorWindow: NSWindow?
+    @Published private(set) var editorWindow: NSWindow?
     private weak var workbenchWindow: NSWindow?
     private var originalParentShadow: Bool?
     private let store: StrongReminderStore
@@ -153,7 +153,22 @@ final class StrongReminderWindowLauncher: NSObject, NSWindowDelegate {
         workbenchWindow === parent && editorWindow != nil
     }
 
+    func buttonTitle(attachedTo parent: NSWindow?) -> String {
+        guard let parent else { return "使用" }
+        return isShowing(attachedTo: parent) ? "收起" : "使用"
+    }
+
+    func toggleWindow(attachedTo parent: NSWindow) {
+        if isShowing(attachedTo: parent) {
+            // Collapse the entire editor, even when its details pane is open.
+            closeWindow()
+        } else {
+            showWindow(attachedTo: parent)
+        }
+    }
+
     func showWindow(attachedTo parent: NSWindow) {
+        // Scheduling already starts at app launch; this is only an idempotent fallback.
         store.start()
         if editorWindow == nil {
             let host = NSHostingController(rootView: StrongReminderEditorView(store: store,
@@ -178,6 +193,8 @@ final class StrongReminderWindowLauncher: NSObject, NSWindowDelegate {
         }
         guard let editorWindow else { return }
         if workbenchWindow !== parent {
+            // Reattaching an existing editor also changes each workbench's button state.
+            objectWillChange.send()
             syncing = true
             if let previous = frameBeforeDetails, let oldParent = workbenchWindow,
                !oldParent.styleMask.contains(.fullScreen) {

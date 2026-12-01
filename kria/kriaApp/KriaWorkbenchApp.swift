@@ -89,13 +89,18 @@ private final class BatchAccessApplicationDelegate: NSObject, NSApplicationDeleg
 #else
 @main
 struct KriaWorkbenchApp: App {
+    @Environment(\.openWindow) private var openWindow
+    private static let workbenchID = "workbench"
+
     init() {
         StrongReminderStore.shared.start()
     }
 
     var body: some Scene {
-        WindowGroup("Kria 工作台") {
-            WorkbenchView()
+        WindowGroup("Kria 工作台", id: Self.workbenchID) {
+            WorkbenchView(desktopPet: .shared) { [openWindow] in
+                openWindow(id: Self.workbenchID)
+            }
         }
         .windowStyle(.hiddenTitleBar)
     }

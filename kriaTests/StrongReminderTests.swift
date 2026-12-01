@@ -274,8 +274,9 @@ final class StrongReminderTests: XCTestCase {
         parent.setContentSize(NSSize(width: 940, height: 760))
         XCTAssertEqual(theme.frame, petFrame, "缩放主面板不改变桌宠尺寸")
         parent.close()
-        XCTAssertNil(controller.themeWindow)
-        XCTAssertNil(controller.player)
+        XCTAssertTrue(controller.themeWindow === theme)
+        XCTAssertTrue(theme.isVisible, "关闭工作台也应保留桌宠")
+        XCTAssertNotNil(controller.player)
     }
 
     @MainActor
@@ -331,8 +332,9 @@ final class StrongReminderTests: XCTestCase {
                              "提醒切换期间动画应持续向前播放，不 seek 回起点")
         launcher.showWindow(attachedTo: parent)
         parent.close()
-        XCTAssertNil(controller.player)
-        XCTAssertNil(controller.themeWindow)
+        XCTAssertTrue(controller.player === player)
+        XCTAssertTrue(controller.themeWindow === theme)
+        XCTAssertTrue(theme.isVisible)
         XCTAssertNil(launcher.editorWindow)
     }
 
@@ -366,17 +368,18 @@ final class StrongReminderTests: XCTestCase {
     @MainActor
     func testDesktopPetPlaysOnceStaysWhenMinimizedAndDoubleClickWakesWorkbenchAndReplays() async throws {
         _ = NSApplication.shared
-        let host = NSHostingController(rootView: WorkbenchView())
+        let controller = DynamicThemeWindowController()
+        let host = NSHostingController(rootView: WorkbenchView(desktopPet: controller))
         let parent = NSWindow(contentViewController: host)
         parent.isReleasedWhenClosed = false
         parent.setContentSize(NSSize(width: 920, height: 720))
-        defer { parent.close() }
+        defer { controller.close(); parent.close() }
         parent.makeKeyAndOrderFront(nil)
         NSApplication.shared.activate(ignoringOtherApps: true)
         var theme: NSWindow?
         for _ in 0..<30 {
-            theme = NSApplication.shared.windows.first { $0.title == "桌宠" && $0.isVisible }
-            if theme != nil { break }
+            theme = controller.themeWindow
+            if theme?.isVisible == true { break }
             try await Task.sleep(for: .milliseconds(100))
         }
         let window = try XCTUnwrap(theme, "打开工作台就必须创建桌宠，不需要点击使用")
@@ -452,9 +455,9 @@ final class StrongReminderTests: XCTestCase {
         XCTAssertNil(window.parent)
         XCTAssertEqual(player.rate, 1, "最小化不打断本次动画，也不产生新循环")
         parent.close()
-        XCTAssertFalse(window.isVisible)
-        XCTAssertEqual(player.rate, 0)
-        XCTAssertNil(view.playerLayer.player)
+        XCTAssertTrue(window.isVisible)
+        XCTAssertEqual(player.rate, 1, "红叉关闭主面板不打断桌宠动画")
+        XCTAssertTrue(view.playerLayer.player === player)
     }
 
     @MainActor
@@ -530,6 +533,83 @@ final class StrongReminderTests: XCTestCase {
         let crossing = NSRect(x: -50, y: 200, width: 300, height: 500)
         XCTAssertEqual(DynamicThemeWindowController.constrainedDesktopFrame(crossing, visibleFrames: [left, right]).minX, 0,
                        "跨屏以窗口中心所在屏幕约束")
+    }
+
+    @MainActor
+    func testDesktopPetContextMenuOffersHideAndQuitWithoutPlayingActivatingOrMoving() throws {
+        _ = NSApplication.shared
+        var hides = 0, quits = 0, plays = 0, activations = 0, moves = 0
+        let view = DynamicThemePlayerView(player: AVPlayer(), onQuit: { quits += 1 })
+        let window = NSWindow(contentRect: NSRect(x: 100, y: 100, width: 200, height: 200),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = view
+        defer { window.close() }
+        view.onPlay = { plays += 1 }
+        view.onActivate = { activations += 1 }
+        view.onMove = { _ in moves += 1 }
+        view.onHide = { hides += 1 }
+        let originalFrame = window.frame
+        let rightClick = try petMouseEvent(window, type: .rightMouseDown)
+        let menu = try XCTUnwrap(view.menu(for: rightClick))
+        XCTAssertTrue(menu === view.menu, "原生右键事件应返回桌宠菜单")
+        XCTAssertEqual(menu.items.map(\.title), ["隐藏桌宠", "退出"])
+        let quit = try XCTUnwrap(menu.items.last)
+        XCTAssertFalse(quit.isSeparatorItem)
+        XCTAssertTrue(quit.isEnabled)
+        XCTAssertTrue(quit.target === view)
+        XCTAssertNotNil(quit.action)
+        XCTAssertEqual(quits, 0, "右键打开或取消菜单不得退出应用")
+        XCTAssertTrue(view.toolTip?.contains("右键菜单") == true)
+        XCTAssertTrue(view.accessibilityHelp()?.contains("右键") == true)
+        XCTAssertEqual(plays, 0)
+        XCTAssertEqual(activations, 0)
+        XCTAssertEqual(moves, 0)
+        XCTAssertEqual(window.frame, originalFrame)
+        menu.performActionForItem(at: 0)
+        XCTAssertEqual(hides, 1)
+        XCTAssertEqual(quits, 0, "隐藏桌宠不得退出应用")
+        menu.performActionForItem(at: 1)
+        XCTAssertEqual(quits, 1, "选择退出应调用退出应用动作，不仅隐藏桌宠")
+        XCTAssertEqual(plays, 0)
+        XCTAssertEqual(activations, 0)
+        XCTAssertEqual(moves, 0)
+    }
+
+    @MainActor
+    func testDesktopPetContextMenuCancelsPendingClickAndDragButPreservesSubsequentClicks() throws {
+        _ = NSApplication.shared
+        var plays = 0, activations = 0, moves = 0
+        let view = DynamicThemePlayerView(player: AVPlayer(), onQuit: {})
+        let window = NSWindow(contentRect: NSRect(x: 100, y: 100, width: 200, height: 200),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = view
+        defer { window.close() }
+        view.onPlay = { plays += 1 }
+        view.onActivate = { activations += 1 }
+        view.onMove = { _ in moves += 1 }
+        let start = NSPoint(x: window.frame.midX, y: window.frame.midY)
+        let end = NSPoint(x: start.x + 20, y: start.y + 15)
+        view.mouseDown(with: try petMouseEvent(window, type: .leftMouseDown))
+        _ = view.menu(for: try petMouseEvent(window, type: .rightMouseDown))
+        view.mouseUp(with: try petMouseEvent(window, type: .leftMouseUp))
+        XCTAssertEqual(plays, 0, "取消右键菜单后遗留松开事件不得误播放")
+        view.mouseDown(with: try petMouseEvent(window, type: .leftMouseDown, screenPoint: start, clickCount: 2))
+        view.mouseDragged(with: try petMouseEvent(window, type: .leftMouseDragged, screenPoint: end, clickCount: 2))
+        XCTAssertEqual(moves, 1)
+        _ = view.menu(for: try petMouseEvent(window, type: .rightMouseDown))
+        view.mouseDragged(with: try petMouseEvent(window, type: .leftMouseDragged, screenPoint: end))
+        view.mouseUp(with: try petMouseEvent(window, type: .leftMouseUp, clickCount: 2))
+        XCTAssertEqual(moves, 1, "右键菜单应清除未结束的拖动")
+        XCTAssertEqual(activations, 0)
+        XCTAssertEqual(plays, 0)
+        view.mouseDown(with: try petMouseEvent(window, type: .leftMouseDown))
+        view.mouseUp(with: try petMouseEvent(window, type: .leftMouseUp))
+        XCTAssertEqual(plays, 1, "菜单关闭后正常单击仍应播放")
+        view.mouseDown(with: try petMouseEvent(window, type: .leftMouseDown, clickCount: 2))
+        view.mouseUp(with: try petMouseEvent(window, type: .leftMouseUp, clickCount: 2))
+        XCTAssertEqual(activations, 1, "菜单关闭后双击仍应唤醒")
     }
 
     @MainActor
@@ -658,11 +738,94 @@ final class StrongReminderTests: XCTestCase {
         view.mouseUp(with: try petMouseEvent(window, type: .leftMouseUp, screenPoint: outside))
         XCTAssertTrue(NSScreen.screens.contains { $0.visibleFrame.contains(window.frame) },
                       "拖到屏幕边缘时应约束可见范围，不能丢失桌宠")
+        let finalFrame = window.frame
         parent.close()
+        XCTAssertTrue(window.isVisible)
+        XCTAssertEqual(window.frame, finalFrame, "关闭工作台应保留最后拖动的位置")
+        controller.close()
         XCTAssertFalse(window.isVisible)
         XCTAssertNil(view.onActivate)
         XCTAssertNil(view.onPlay)
         XCTAssertNil(view.onMove)
+        XCTAssertNil(view.onHide)
+    }
+
+    @MainActor
+    func testDesktopPetSurvivesClosingAndDoubleClickReopensTheWorkbenchWithoutCreatingAnotherPet() throws {
+        _ = NSApplication.shared
+        let controller = DynamicThemeWindowController()
+        let first = NSWindow(contentRect: NSRect(x: 50, y: 50, width: 920, height: 720),
+                             styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        let reopened = NSWindow(contentRect: NSRect(x: 70, y: 70, width: 920, height: 720),
+                                styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        first.isReleasedWhenClosed = false
+        reopened.isReleasedWhenClosed = false
+        defer { controller.close(); first.close(); reopened.close() }
+        first.orderFront(nil)
+        var reopenCount = 0
+        controller.attach(to: first) { [weak controller] in
+            reopenCount += 1
+            reopened.orderFront(nil)
+            controller?.attach(to: reopened)
+        }
+        let pet = try XCTUnwrap(controller.themeWindow)
+        let player = try XCTUnwrap(controller.player)
+        let view = try XCTUnwrap(pet.contentView as? DynamicThemePlayerView)
+        let frame = pet.frame
+        XCTAssertFalse(pet.canHide, "应用隐藏时不应跟随隐藏桌宠")
+        first.close()
+        XCTAssertTrue(pet.isVisible)
+        view.mouseDown(with: try petMouseEvent(pet, type: .leftMouseDown))
+        view.mouseUp(with: try petMouseEvent(pet, type: .leftMouseUp))
+        XCTAssertEqual(reopenCount, 0, "单击只播放，不应重新打开主面板")
+        view.mouseDown(with: try petMouseEvent(pet, type: .leftMouseDown, clickCount: 2))
+        view.mouseUp(with: try petMouseEvent(pet, type: .leftMouseUp, clickCount: 2))
+        XCTAssertEqual(reopenCount, 1)
+        XCTAssertTrue(reopened.isVisible)
+        XCTAssertTrue(controller.themeWindow === pet)
+        XCTAssertTrue(controller.player === player)
+        XCTAssertEqual(pet.frame, frame)
+        controller.activatePet()
+        XCTAssertEqual(reopenCount, 1, "新工作台已连接时不能再打开重复窗口")
+    }
+
+    @MainActor
+    func testDesktopPetContextMenuAndWorkbenchToggleShareVisibilityAcrossWindowChanges() throws {
+        _ = NSApplication.shared
+        let controller = DynamicThemeWindowController()
+        let first = NSWindow(contentRect: NSRect(x: 50, y: 50, width: 920, height: 720),
+                             styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        let reopened = NSWindow(contentRect: NSRect(x: 70, y: 70, width: 920, height: 720),
+                                styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        first.isReleasedWhenClosed = false
+        reopened.isReleasedWhenClosed = false
+        defer { controller.close(); first.close(); reopened.close() }
+        first.orderFront(nil)
+        controller.attach(to: first)
+        let pet = try XCTUnwrap(controller.themeWindow)
+        let view = try XCTUnwrap(pet.contentView as? DynamicThemePlayerView)
+        let menu = try XCTUnwrap(view.menu(for: petMouseEvent(pet, type: .rightMouseDown)))
+        let frame = pet.frame
+        let player = try XCTUnwrap(controller.player)
+        XCTAssertEqual(controller.toggleTitle, "收起桌宠")
+        menu.performActionForItem(at: 0)
+        XCTAssertFalse(controller.isPetEnabled)
+        XCTAssertFalse(pet.isVisible)
+        XCTAssertEqual(player.rate, 0)
+        XCTAssertEqual(controller.toggleTitle, "开启桌宠")
+        first.close()
+        reopened.orderFront(nil)
+        controller.attach(to: reopened)
+        XCTAssertFalse(pet.isVisible, "重新打开主面板不能覆盖用户的隐藏选择")
+        controller.setPetEnabled(true)
+        XCTAssertTrue(pet.isVisible)
+        XCTAssertTrue(controller.themeWindow === pet)
+        XCTAssertTrue(controller.player === player)
+        XCTAssertEqual(pet.frame, frame)
+        XCTAssertEqual(controller.toggleTitle, "收起桌宠")
+        controller.setPetEnabled(false)
+        XCTAssertFalse(pet.isVisible)
+        XCTAssertEqual(controller.toggleTitle, "开启桌宠")
     }
 
     @MainActor
@@ -674,6 +837,91 @@ final class StrongReminderTests: XCTestCase {
         controller.attach(to: parent)
         XCTAssertNil(controller.themeWindow)
         XCTAssertNil(controller.player)
+    }
+
+    func testWorkbenchPaletteUsesOneCenterAndSixSeparateOuterHexagons() {
+        let tileWidth = WorkbenchPaletteLayout.tileWidth
+        let pitch = tileWidth + WorkbenchPaletteLayout.menuGap
+        let slots = WorkbenchPaletteLayout.Slot.allCases
+        XCTAssertEqual(slots.count, 7)
+        XCTAssertEqual(WorkbenchPaletteLayout.Slot.center.offset(pitch: pitch), .zero)
+        XCTAssertEqual(WorkbenchPaletteLayout.Slot.desktopPet.offset(pitch: pitch), CGSize(width: pitch, height: 0))
+        XCTAssertEqual(tileWidth, 36)
+        XCTAssertEqual(WorkbenchPaletteLayout.menuSize.width, 118)
+        XCTAssertLessThan(WorkbenchPaletteLayout.menuSize.height, 120)
+
+        let offsets = slots.map { $0.offset(pitch: pitch) }
+        for (index, offset) in offsets.enumerated() {
+            if slots[index] != .center {
+                XCTAssertEqual(hypot(offset.width, offset.height), pitch, accuracy: 0.001)
+            }
+            for other in offsets.dropFirst(index + 1) {
+                XCTAssertGreaterThan(hypot(offset.width - other.width, offset.height - other.height), tileWidth)
+            }
+        }
+    }
+
+    func testWorkbenchPaletteFitsInsideHeaderToTheLeftOfItsTrigger() {
+        for width: CGFloat in [872, 1200] {
+            let header = CGRect(x: 24, y: 24, width: width, height: WorkbenchPaletteLayout.menuSize.height)
+            let menu = WorkbenchPaletteLayout.menuFrame(in: header)
+            let triggerLeft = header.maxX - WorkbenchPaletteLayout.triggerSize
+            XCTAssertTrue(header.contains(menu))
+            XCTAssertEqual(menu.minY, header.minY, accuracy: 0.001)
+            XCTAssertEqual(triggerLeft - menu.maxX, WorkbenchPaletteLayout.triggerGap, accuracy: 0.001)
+        }
+    }
+
+    @MainActor
+    func testWorkbenchPaletteHexagonHasFlatSidesAndRoundedVertices() {
+        let size = WorkbenchPaletteLayout.hexagonSize(width: WorkbenchPaletteLayout.tileWidth)
+        let path = WorkbenchPaletteHexagon().path(in: CGRect(origin: .zero, size: size))
+        XCTAssertTrue(path.contains(CGPoint(x: 0.5, y: size.height * 0.4)))
+        XCTAssertTrue(path.contains(CGPoint(x: size.width / 2, y: 1)))
+        XCTAssertFalse(path.contains(CGPoint(x: size.width / 2, y: 0.1)))
+        XCTAssertFalse(path.contains(CGPoint(x: size.width - 1, y: 1)))
+    }
+
+    @MainActor
+    func testWorkbenchPaletteRendersAllSevenHexagonsWithoutABackplate() throws {
+        let pitch = WorkbenchPaletteLayout.tileWidth + WorkbenchPaletteLayout.menuGap
+        for appearance in [ColorScheme.light, .dark] {
+            let bitmap = try renderIcon(WorkbenchPalette(petToggleTitle: "收起桌宠", isPetEnabled: true) {}
+                .environment(\.colorScheme, appearance))
+            var colors: [NSColor] = []
+            for slot in WorkbenchPaletteLayout.Slot.allCases {
+                let offset = slot.offset(pitch: pitch)
+                // Sample clear of the desk-pet symbol so every swatch is measured the same way.
+                let x = bitmap.pixelsWide / 2 + Int(offset.width * 2) + 22
+                let y = bitmap.pixelsHigh / 2 + Int(offset.height * 2)
+                let color = try XCTUnwrap(bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB))
+                XCTAssertGreaterThan(color.alphaComponent, 0.95, "\(slot) should be filled")
+                XCTAssertGreaterThan(min(color.redComponent, color.greenComponent, color.blueComponent), 0.50,
+                                     "\(slot) should remain a light swatch")
+                for other in colors {
+                    let distance = hypot(hypot(color.redComponent - other.redComponent,
+                                               color.greenComponent - other.greenComponent),
+                                         color.blueComponent - other.blueComponent)
+                    XCTAssertGreaterThan(distance, 0.05, "\(slot) should have a distinct tint")
+                }
+                colors.append(color)
+            }
+            XCTAssertLessThan(bitmap.colorAt(x: 2, y: 2)?.alphaComponent ?? 1, 0.05)
+            let gapX = bitmap.pixelsWide / 2 + Int(pitch)
+            XCTAssertLessThan(bitmap.colorAt(x: gapX, y: bitmap.pixelsHigh / 2)?.alphaComponent ?? 1, 0.50)
+        }
+    }
+
+    @MainActor
+    func testWorkbenchPaletteIdleGlowFadesOutsideTheHexagons() throws {
+        let palette = WorkbenchPalette(petToggleTitle: "开启桌宠", isPetEnabled: false) {}
+        let bitmap = try renderIcon(palette.padding(12))
+        let y = bitmap.pixelsHigh / 2
+        let nearEdge = try XCTUnwrap(bitmap.colorAt(x: 22, y: y)).alphaComponent
+        let fartherOut = try XCTUnwrap(bitmap.colorAt(x: 10, y: y)).alphaComponent
+        XCTAssertGreaterThan(nearEdge, 0.02)
+        XCTAssertLessThan(nearEdge, 0.40)
+        XCTAssertLessThan(fartherOut, nearEdge)
     }
 
     func testWorkbenchIconMetricsRestoreFullSizeReminderStyle() {
@@ -909,6 +1157,92 @@ final class StrongReminderTests: XCTestCase {
         parent.close()
         XCTAssertNil(launcher.editorWindow)
         XCTAssertTrue(parent.hasShadow)
+    }
+
+    @MainActor
+    func testWorkbenchReminderToggleClosesEntireEditorAndTracksExternalClose() throws {
+        _ = NSApplication.shared
+        let (store, defaults, suite) = try makeStore(alertCoordinator: AlertSpy())
+        let launcher = StrongReminderWindowLauncher(store: store)
+        let parent = NSWindow(contentRect: NSRect(x: 50, y: 50, width: 920, height: 720),
+                              styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        parent.isReleasedWhenClosed = false
+        parent.hasShadow = true
+        defer {
+            launcher.closeWindow()
+            parent.close()
+            store.stop()
+            defaults.removePersistentDomain(forName: suite)
+        }
+        var stateChanges = 0
+        let observation = launcher.objectWillChange.sink { stateChanges += 1 }
+        defer { observation.cancel() }
+        store.start()
+        XCTAssertNil(launcher.editorWindow, "默认启用提醒不应自动打开编辑界面")
+        XCTAssertEqual(launcher.buttonTitle(attachedTo: nil), "使用")
+        XCTAssertEqual(launcher.buttonTitle(attachedTo: parent), "使用")
+        launcher.toggleWindow(attachedTo: parent)
+        let editor = try XCTUnwrap(launcher.editorWindow)
+        XCTAssertTrue(editor.isVisible)
+        XCTAssertEqual(launcher.buttonTitle(attachedTo: parent), "收起")
+        let id = store.add()
+        launcher.detailsSession.select(try XCTUnwrap(store.item(id: id)))
+        launcher.detailsSession.draft.title = "收起前保存详情"
+        let changesBeforeCollapse = stateChanges
+        launcher.toggleWindow(attachedTo: parent)
+        XCTAssertNil(launcher.editorWindow, "工作台收起应关闭整个编辑窗口，而非只关闭详情")
+        XCTAssertFalse(editor.isVisible)
+        XCTAssertNil(launcher.detailsSession.selectedID)
+        XCTAssertEqual(store.item(id: id)?.title, "收起前保存详情")
+        XCTAssertEqual(launcher.buttonTitle(attachedTo: parent), "使用")
+        XCTAssertGreaterThan(stateChanges, changesBeforeCollapse, "外层入口应收到窗口关闭的状态更新")
+        XCTAssertTrue(parent.hasShadow)
+        XCTAssertTrue(store.isRunning)
+
+        launcher.toggleWindow(attachedTo: parent)
+        XCTAssertEqual(launcher.buttonTitle(attachedTo: parent), "收起")
+        try XCTUnwrap(launcher.editorWindow).performClose(nil)
+        XCTAssertEqual(launcher.buttonTitle(attachedTo: parent), "使用", "窗口自身关闭也应恢复使用按钮")
+        launcher.toggleWindow(attachedTo: parent)
+        parent.close()
+        XCTAssertEqual(launcher.buttonTitle(attachedTo: parent), "使用")
+        XCTAssertNil(launcher.editorWindow)
+        XCTAssertTrue(store.isRunning, "工作台关闭后提醒仍应运行")
+    }
+
+    @MainActor
+    func testReminderToggleTracksTheWorkbenchWhenEditorMovesBetweenWindows() throws {
+        _ = NSApplication.shared
+        let (store, defaults, suite) = try makeStore(alertCoordinator: AlertSpy())
+        let launcher = StrongReminderWindowLauncher(store: store)
+        let first = NSWindow(contentRect: NSRect(x: 50, y: 50, width: 920, height: 720),
+                             styleMask: [.titled], backing: .buffered, defer: false)
+        let second = NSWindow(contentRect: NSRect(x: 80, y: 80, width: 920, height: 720),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        first.isReleasedWhenClosed = false
+        second.isReleasedWhenClosed = false
+        defer {
+            launcher.closeWindow()
+            first.close()
+            second.close()
+            store.stop()
+            defaults.removePersistentDomain(forName: suite)
+        }
+        launcher.toggleWindow(attachedTo: first)
+        let editor = try XCTUnwrap(launcher.editorWindow)
+        XCTAssertEqual(launcher.buttonTitle(attachedTo: first), "收起")
+        XCTAssertEqual(launcher.buttonTitle(attachedTo: second), "使用")
+        launcher.toggleWindow(attachedTo: second)
+        XCTAssertTrue(launcher.editorWindow === editor)
+        XCTAssertTrue(editor.parent === second)
+        XCTAssertEqual(launcher.buttonTitle(attachedTo: first), "使用")
+        XCTAssertEqual(launcher.buttonTitle(attachedTo: second), "收起")
+        first.close()
+        XCTAssertTrue(launcher.editorWindow === editor, "原工作台关闭不能关闭已转移的编辑窗口")
+        launcher.toggleWindow(attachedTo: second)
+        XCTAssertEqual(launcher.buttonTitle(attachedTo: second), "使用")
+        XCTAssertNil(launcher.editorWindow)
+        XCTAssertTrue(store.isRunning)
     }
 
     @MainActor
@@ -1294,6 +1628,43 @@ final class StrongReminderTests: XCTestCase {
         XCTAssertTrue(store.activeIDs.isEmpty)
         XCTAssertTrue(spy.latestActiveIDs.isEmpty)
         XCTAssertEqual(spy.presentations.count, 1)
+    }
+
+    @MainActor
+    func testAutomaticAlarmStillFiresAfterWorkbenchCollapsesEditor() async throws {
+        _ = NSApplication.shared
+        let tone = ToneSpy()
+        let coordinator = StrongReminderAlertCoordinator(tonePlayer: tone)
+        let (store, defaults, suite) = try makeStore(alertCoordinator: coordinator)
+        let launcher = StrongReminderWindowLauncher(store: store)
+        let parent = NSWindow(contentRect: NSRect(x: 50, y: 50, width: 920, height: 720),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        parent.isReleasedWhenClosed = false
+        defer {
+            launcher.closeWindow()
+            parent.close()
+            store.stop()
+            defaults.removePersistentDomain(forName: suite)
+        }
+        store.start()
+        launcher.toggleWindow(attachedTo: parent)
+        launcher.toggleWindow(attachedTo: parent)
+        XCTAssertNil(launcher.editorWindow)
+        XCTAssertTrue(store.isRunning)
+        let id = try addScheduledItem(to: store, at: Date().addingTimeInterval(1.2))
+        try await waitForAlarm(in: store, id: id)
+        let alarm = try XCTUnwrap(coordinator.window)
+        XCTAssertTrue(alarm.isVisible, "收起后到期应自动弹出独立的提醒窗口")
+        XCTAssertTrue(tone.isRinging)
+        XCTAssertNil(launcher.editorWindow, "到期提醒不应自动展开编辑界面")
+        launcher.toggleWindow(attachedTo: parent)
+        launcher.toggleWindow(attachedTo: parent)
+        XCTAssertTrue(coordinator.window === alarm)
+        XCTAssertTrue(alarm.isVisible, "收起编辑界面不得关闭已经触发的提醒")
+        XCTAssertTrue(tone.isRinging)
+        store.setCompleted(id: id, completed: true)
+        XCTAssertNil(coordinator.window)
+        XCTAssertFalse(tone.isRinging)
     }
 
     @MainActor

@@ -2,6 +2,7 @@ import AppKit
 import SwiftUI
 
 struct StrongReminderFeatureView: View {
+    @ObservedObject private var launcher = StrongReminderWindowLauncher.shared
     @State private var workbenchReference = StrongReminderWorkbenchReference()
     @State private var windowReady = false
 
@@ -17,16 +18,16 @@ struct StrongReminderFeatureView: View {
                         .font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button("使用") {
+                Button(launcher.buttonTitle(attachedTo: workbenchReference.window)) {
                     if let workbenchWindow = workbenchReference.window {
-                        StrongReminderWindowLauncher.shared.showWindow(attachedTo: workbenchWindow)
+                        launcher.toggleWindow(attachedTo: workbenchWindow)
                     }
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(StrongReminderStyle.blue)
                 .disabled(!windowReady)
             }
-            Text("记下待办与重要时间，到期置顶提醒，直到完成或稍后处理。")
+            Text("提醒默认开启，收起界面不影响到期提醒，直到完成或稍后处理。")
                 .font(.system(size: 13)).foregroundStyle(.secondary)
         }
         .padding(20).frame(maxWidth: .infinity, alignment: .leading)
@@ -36,7 +37,6 @@ struct StrongReminderFeatureView: View {
             workbenchReference.window = $0
             windowReady = $0 != nil
         })
-        .onAppear { StrongReminderStore.shared.start() }
     }
 }
 

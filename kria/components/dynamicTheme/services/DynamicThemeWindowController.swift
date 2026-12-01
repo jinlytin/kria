@@ -1,5 +1,6 @@
 import AppKit
 import AVFoundation
+import Combine
 
 @MainActor
 private final class DynamicThemeResourceLocator: NSObject {}
@@ -27,6 +28,7 @@ final class DynamicThemePlayerView: NSView {
     var onActivate: (() -> Void)?
     var onPlay: (() -> Void)?
     var onMove: ((NSPoint) -> Void)?
+    var onHide: (() -> Void)?
     private struct MouseInteraction {
         let screenPoint: NSPoint
         let windowOrigin: NSPoint
@@ -34,10 +36,12 @@ final class DynamicThemePlayerView: NSView {
         var isDragging = false
     }
     private var interaction: MouseInteraction?
+    private let onQuit: @MainActor () -> Void
     var contentScale: CGFloat = 1
     override var isOpaque: Bool { false }
 
-    init(player: AVPlayer) {
+    init(player: AVPlayer, onQuit: @escaping @MainActor () -> Void = { NSApplication.shared.terminate(nil) }) {
+        self.onQuit = onQuit
         super.init(frame: .zero)
         wantsLayer = true
         layer?.backgroundColor = NSColor.clear.cgColor
@@ -49,14 +53,45 @@ final class DynamicThemePlayerView: NSView {
         setAccessibilityElement(true)
         setAccessibilityRole(.button)
         setAccessibilityLabel("桌宠")
-        setAccessibilityHelp("单击播放动画，双击唤醒工作台，按住拖动调整位置")
-        toolTip = "单击播放 · 双击唤醒工作台 · 按住拖动"
+        setAccessibilityHelp("单击播放动画，双击唤醒工作台，按住拖动调整位置，右键打开菜单")
+        toolTip = "单击播放 · 双击唤醒工作台 · 按住拖动 · 右键菜单"
+        menu = makeContextMenu()
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
+    // Keep all pet menu entries here so future actions can be added independently of gestures.
+    private func makeContextMenu() -> NSMenu {
+        let menu = NSMenu(title: "桌宠")
+        for (title, action) in [("隐藏桌宠", #selector(hidePet(_:))), ("退出", #selector(quitApplication(_:)))] {
+            let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+            item.target = self
+            menu.addItem(item)
+        }
+        return menu
+    }
+
+    @objc private func hidePet(_ sender: NSMenuItem) {
+        onHide?()
+    }
+
+    @objc private func quitApplication(_ sender: NSMenuItem) {
+        onQuit()
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        // A context-menu gesture must not leave a pending left click or drag behind.
+        interaction = nil
+        window?.invalidateCursorRects(for: self)
+        return menu
+    }
+
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func mouseDown(with event: NSEvent) {
+        if event.modifierFlags.contains(.control) {
+            rightMouseDown(with: event)
+            return
+        }
         guard let window else { return }
         interaction = MouseInteraction(screenPoint: window.convertPoint(toScreen: event.locationInWindow),
                                        windowOrigin: window.frame.origin, clickCount: event.clickCount)
@@ -105,21 +140,24 @@ final class DynamicThemePlayerView: NSView {
     }
 }
 
-// The workbench supplies initial placement and lifecycle only; component panels never control the pet.
+// The pet belongs to the application. The workbench only supplies initial placement and a target to activate.
 @MainActor
-final class DynamicThemeWindowController: NSObject {
+final class DynamicThemeWindowController: NSObject, ObservableObject {
+    static let shared = DynamicThemeWindowController()
     static let footprintScale: CGFloat = sqrt(0.5)
+    @Published private(set) var isPetEnabled = true
+    var toggleTitle: String { isPetEnabled ? "收起桌宠" : "开启桌宠" }
     private(set) var themeWindow: NSWindow?
     private(set) var player: AVPlayer?
     private(set) var isPlayingAnimation = false
     private weak var parentWindow: NSWindow?
+    private var reopenWorkbench: (() -> Void)?
     private var needsInitialPlayback = true
     private var isSeeking = false
     private var needsWorkbenchActivation = false
     private var playbackGeneration = UUID()
     private var activationGeneration = UUID()
     private var attachmentGeneration = UUID()
-    private var syncing = false
     private var playbackEndObserver: NSObjectProtocol?
     private let assetURL: URL?
 
@@ -132,10 +170,16 @@ final class DynamicThemeWindowController: NSObject {
         super.init()
     }
 
-    func attach(to parent: NSWindow) {
+    func attach(to parent: NSWindow, reopenWorkbench: (() -> Void)? = nil) {
+        if let reopenWorkbench { self.reopenWorkbench = reopenWorkbench }
         guard parentWindow !== parent else { return }
-        close()
-        guard let assetURL else { return }
+        detachFromWorkbench()
+        parentWindow = parent
+        let center = NotificationCenter.default
+        center.addObserver(self, selector: #selector(workbenchRestored), name: NSWindow.didDeminiaturizeNotification, object: parent)
+        center.addObserver(self, selector: #selector(parentWillMiniaturize), name: NSWindow.willMiniaturizeNotification, object: parent)
+        center.addObserver(self, selector: #selector(parentClosed), name: NSWindow.willCloseNotification, object: parent)
+        guard themeWindow == nil, let assetURL else { return }
         let item = AVPlayerItem(url: assetURL)
         let player = AVPlayer(playerItem: item)
         player.isMuted = true
@@ -150,6 +194,7 @@ final class DynamicThemeWindowController: NSObject {
         window.ignoresMouseEvents = false
         window.isMovable = false
         window.hidesOnDeactivate = false
+        window.canHide = false
         window.level = .floating
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         let view = DynamicThemePlayerView(player: player)
@@ -157,21 +202,10 @@ final class DynamicThemeWindowController: NSObject {
         view.onActivate = { [weak self] in self?.activatePet() }
         view.onPlay = { [weak self] in self?.playAnimationOnce() }
         view.onMove = { [weak self] origin in self?.movePet(to: origin) }
+        view.onHide = { [weak self] in self?.setPetEnabled(false) }
         window.contentView = view
         self.player = player
         themeWindow = window
-        parentWindow = parent
-        let center = NotificationCenter.default
-        for name in [NSWindow.didMoveNotification, NSWindow.didResizeNotification,
-                     NSWindow.didChangeScreenNotification, NSWindow.didDeminiaturizeNotification,
-                     NSWindow.didEnterFullScreenNotification, NSWindow.didExitFullScreenNotification] {
-            center.addObserver(self, selector: #selector(geometryChanged), name: name, object: parent)
-        }
-        center.addObserver(self, selector: #selector(parentWillMiniaturize), name: NSWindow.willMiniaturizeNotification,
-                           object: parent)
-        for name in [NSWindow.didMiniaturizeNotification, NSWindow.didBecomeKeyNotification] {
-            center.addObserver(self, selector: #selector(visibilityChanged), name: name, object: parent)
-        }
         let attachment = attachmentGeneration
         playbackEndObserver = center.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item,
                                                 queue: .main) { [weak self] _ in
@@ -180,41 +214,22 @@ final class DynamicThemeWindowController: NSObject {
                 self.animationEnded()
             }
         }
-        center.addObserver(self, selector: #selector(parentClosed), name: NSWindow.willCloseNotification, object: parent)
-        center.addObserver(self, selector: #selector(visibilityChanged), name: NSApplication.didHideNotification, object: nil)
-        center.addObserver(self, selector: #selector(visibilityChanged), name: NSApplication.didUnhideNotification, object: nil)
-        center.addObserver(self, selector: #selector(geometryChanged), name: NSApplication.didChangeScreenParametersNotification,
-                           object: nil)
-        syncFrame()
+        center.addObserver(self, selector: #selector(screenParametersChanged),
+                           name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        center.addObserver(self, selector: #selector(applicationWillTerminate),
+                           name: NSApplication.willTerminateNotification, object: nil)
+        window.setFrame(initialFrame(beside: parent), display: true)
         refreshVisibility()
     }
 
-    private var sidebarWidth: CGFloat {
-        guard let screen = parentWindow?.screen?.visibleFrame else { return 440 }
-        return min(440, max(360, screen.width - 920))
-    }
-
-    private func syncFrame() {
-        guard !syncing, let parentWindow, let themeWindow else { return }
-        syncing = true
-        defer { syncing = false }
-        // After initial placement, parent geometry changes must not move or resize the pet.
-        if themeWindow.frame.width > 0 && themeWindow.frame.height > 0 {
-            let frame = Self.constrainedDesktopFrame(themeWindow.frame,
-                                                     visibleFrames: NSScreen.screens.map(\.visibleFrame))
-            if themeWindow.frame != frame { themeWindow.setFrame(frame, display: true) }
-            return
-        }
+    private func initialFrame(beside parent: NSWindow) -> NSRect {
+        let screen = parent.screen?.visibleFrame ?? NSScreen.main?.visibleFrame
+        let sidebarWidth = min(440, max(360, (screen?.width ?? 1360) - 920))
         let scale = Self.footprintScale
         // NSWindow aligns its frame to desktop points; round explicitly to avoid fractional drift.
-        let width = (sidebarWidth * scale).rounded()
-        let height = (parentWindow.frame.height * scale).rounded()
-        var frame = NSRect(x: parentWindow.frame.maxX, y: parentWindow.frame.minY, width: width, height: height)
-        if let screen = parentWindow.screen?.visibleFrame {
-            frame.origin.x = min(max(frame.minX, screen.minX), max(screen.minX, screen.maxX - width))
-            frame.origin.y = min(max(frame.minY, screen.minY), max(screen.minY, screen.maxY - height))
-        }
-        if themeWindow.frame != frame { themeWindow.setFrame(frame, display: true) }
+        let frame = NSRect(x: parent.frame.maxX, y: parent.frame.minY,
+                           width: (sidebarWidth * scale).rounded(), height: (parent.frame.height * scale).rounded())
+        return Self.constrainedDesktopFrame(frame, visibleFrames: screen.map { [$0] } ?? [])
     }
 
     static func constrainedDesktopFrame(_ frame: NSRect, visibleFrames: [NSRect]) -> NSRect {
@@ -253,16 +268,16 @@ final class DynamicThemeWindowController: NSObject {
         themeWindow.setFrame(frame, display: true)
     }
 
-    private var shouldShowPet: Bool {
-        guard let parentWindow else { return false }
-        return !NSApplication.shared.isHidden
-            && (parentWindow.isMiniaturized || parentWindow.isVisible)
+    func setPetEnabled(_ enabled: Bool) {
+        guard isPetEnabled != enabled else { return }
+        isPetEnabled = enabled
+        refreshVisibility()
     }
 
     private func refreshVisibility() {
         guard let themeWindow else { return }
-        if shouldShowPet {
-            if !themeWindow.isVisible { themeWindow.orderFront(nil) }
+        if isPetEnabled {
+            if !themeWindow.isVisible { themeWindow.orderFrontRegardless() }
             if needsInitialPlayback {
                 needsInitialPlayback = false
                 isPlayingAnimation = true
@@ -276,18 +291,23 @@ final class DynamicThemeWindowController: NSObject {
 
     // Only a double click (or explicit accessibility activation) wakes the workbench.
     func activatePet() {
-        guard let parentWindow else { return }
-        NSApplication.shared.unhide(nil)
-        needsWorkbenchActivation = needsWorkbenchActivation || parentWindow.isMiniaturized
-        if parentWindow.isMiniaturized { parentWindow.deminiaturize(nil) }
-        NSApplication.shared.activate(ignoringOtherApps: true)
-        parentWindow.makeKeyAndOrderFront(nil)
+        guard isPetEnabled, themeWindow != nil else { return }
+        let app = NSApplication.shared
+        app.unhide(nil)
+        app.activate(ignoringOtherApps: true)
+        if let parentWindow {
+            needsWorkbenchActivation = needsWorkbenchActivation || parentWindow.isMiniaturized
+            if parentWindow.isMiniaturized { parentWindow.deminiaturize(nil) }
+            parentWindow.makeKeyAndOrderFront(nil)
+        } else {
+            reopenWorkbench?()
+        }
         playAnimationOnce()
     }
 
     // A single click replays without activating the app or restoring a minimized window.
     func playAnimationOnce() {
-        guard let player else { return }
+        guard isPetEnabled, let player else { return }
         needsInitialPlayback = false
         isPlayingAnimation = true
         isSeeking = true
@@ -302,8 +322,14 @@ final class DynamicThemeWindowController: NSObject {
                 self.refreshVisibility()
             }
         }
-        syncFrame()
         refreshVisibility()
+    }
+
+    private func detachFromWorkbench() {
+        if let parentWindow { NotificationCenter.default.removeObserver(self, name: nil, object: parentWindow) }
+        parentWindow = nil
+        activationGeneration = UUID()
+        needsWorkbenchActivation = false
     }
 
     func close() {
@@ -311,7 +337,6 @@ final class DynamicThemeWindowController: NSObject {
         if let playbackEndObserver { NotificationCenter.default.removeObserver(playbackEndObserver) }
         playbackEndObserver = nil
         playbackGeneration = UUID()
-        activationGeneration = UUID()
         attachmentGeneration = UUID()
         player?.pause()
         player?.replaceCurrentItem(with: nil)
@@ -321,32 +346,30 @@ final class DynamicThemeWindowController: NSObject {
             view?.onActivate = nil
             view?.onPlay = nil
             view?.onMove = nil
+            view?.onHide = nil
             view?.playerLayer.player = nil
             themeWindow.close()
         }
         themeWindow = nil
         player = nil
-        parentWindow = nil
+        detachFromWorkbench()
+        reopenWorkbench = nil
         isPlayingAnimation = false
         isSeeking = false
-        needsWorkbenchActivation = false
         needsInitialPlayback = true
     }
 
-    @objc private func geometryChanged(_ notification: Notification) {
-        syncFrame()
-        refreshVisibility()
-        if notification.name == NSWindow.didDeminiaturizeNotification && needsWorkbenchActivation {
-            needsWorkbenchActivation = false
-            // Deminiaturization is asynchronous; request focus again after AppKit completes it.
-            let generation = activationGeneration
-            DispatchQueue.main.async { [weak self, weak parent = parentWindow] in
-                guard let self, let parent, self.parentWindow === parent,
-                      self.activationGeneration == generation, !parent.isMiniaturized,
-                      !NSApplication.shared.isHidden else { return }
-                NSApplication.shared.activate(ignoringOtherApps: true)
-                parent.makeKeyAndOrderFront(nil)
-            }
+    @objc private func workbenchRestored(_ notification: Notification) {
+        guard needsWorkbenchActivation else { return }
+        needsWorkbenchActivation = false
+        // Deminiaturization is asynchronous; request focus again after AppKit completes it.
+        let generation = activationGeneration
+        DispatchQueue.main.async { [weak self, weak parent = parentWindow] in
+            guard let self, let parent, self.parentWindow === parent,
+                  self.activationGeneration == generation, !parent.isMiniaturized,
+                  !NSApplication.shared.isHidden else { return }
+            NSApplication.shared.activate(ignoringOtherApps: true)
+            parent.makeKeyAndOrderFront(nil)
         }
     }
 
@@ -355,13 +378,11 @@ final class DynamicThemeWindowController: NSObject {
         needsWorkbenchActivation = false
     }
 
-    @objc private func visibilityChanged(_ notification: Notification) {
-        if notification.name == NSApplication.didHideNotification {
-            activationGeneration = UUID()
-            needsWorkbenchActivation = false
-        }
-        refreshVisibility()
+    @objc private func screenParametersChanged(_ notification: Notification) {
+        if let origin = themeWindow?.frame.origin { movePet(to: origin) }
     }
+
+    @objc private func applicationWillTerminate(_ notification: Notification) { close() }
 
     private func animationEnded() {
         guard !isSeeking, let player, let item = player.currentItem else { return }
@@ -373,5 +394,5 @@ final class DynamicThemeWindowController: NSObject {
         player.pause()
     }
 
-    @objc private func parentClosed(_ notification: Notification) { close() }
+    @objc private func parentClosed(_ notification: Notification) { detachFromWorkbench() }
 }
