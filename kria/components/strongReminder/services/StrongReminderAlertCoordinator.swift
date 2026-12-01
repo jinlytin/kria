@@ -157,7 +157,7 @@ private struct StrongReminderAlertView: View {
             }
         }
         .padding(24).frame(width: 440, height: 500)
-        .background(WorkbenchSurface(keepsActiveAppearance: true))
+        .background(WorkbenchSurface())
         .tint(StrongReminderStyle.accent)
         .environment(\.controlActiveState, .active)
     }

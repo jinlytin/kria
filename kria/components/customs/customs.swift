@@ -13,24 +13,20 @@ struct CustomsFeatureView: View {
                     Text("网络代理 · 实时抓包 · Header 改写").font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button("使用") { CustomsWindowLauncher.showWindow() }.buttonStyle(.borderedProminent)
+                Button("使用") { CustomsWindowLauncher.showWindow() }
+                    .modifier(WorkbenchActionStyle(tone: .customs))
             }
             Text("检查 App 的请求与响应，复制为 cURL，使用 swimlane 等规则改写请求头。")
                 .font(.system(size: 13)).foregroundStyle(.secondary)
         }
         .padding(20).frame(maxWidth: .infinity, alignment: .leading)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
-        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Color.white.opacity(0.55), lineWidth: 1))
-        .shadow(color: .cyan.opacity(0.10), radius: 18, y: 8)
-        .tint(Color(red: 0.10, green: 0.48, blue: 0.62))
+        .modifier(WorkbenchCardStyle())
     }
 }
 
 struct CustomsWorkbenchIcon: View {
-    private let accent = Color(red: 0.10, green: 0.48, blue: 0.62)
-
     var body: some View {
-        WorkbenchIconTile(accent: accent) { _ in
+        WorkbenchIconTile(tone: .customs) { _, accent in
             Canvas { context, size in
                 let scale = min(size.width, size.height) / 256
                 context.translateBy(x: 0, y: size.height)

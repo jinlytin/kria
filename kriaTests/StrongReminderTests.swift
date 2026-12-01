@@ -861,14 +861,112 @@ final class StrongReminderTests: XCTestCase {
         }
     }
 
-    func testWorkbenchPaletteFitsInsideHeaderToTheLeftOfItsTrigger() {
+    func testWorkbenchPaletteExpandsAroundItsTriggerAndClearsFirstCard() {
+        let triggerSize = WorkbenchPaletteLayout.triggerSize
+        let inset = WorkbenchPaletteLayout.contentInset
+        let headerHeight = WorkbenchPaletteLayout.headerMinHeight
+        XCTAssertLessThan(headerHeight, WorkbenchPaletteLayout.menuSize.height)
+
         for width: CGFloat in [872, 1200] {
-            let header = CGRect(x: 24, y: 24, width: width, height: WorkbenchPaletteLayout.menuSize.height)
-            let menu = WorkbenchPaletteLayout.menuFrame(in: header)
-            let triggerLeft = header.maxX - WorkbenchPaletteLayout.triggerSize
-            XCTAssertTrue(header.contains(menu))
-            XCTAssertEqual(menu.minY, header.minY, accuracy: 0.001)
-            XCTAssertEqual(triggerLeft - menu.maxX, WorkbenchPaletteLayout.triggerGap, accuracy: 0.001)
+            let header = CGRect(x: inset, y: inset, width: width, height: headerHeight)
+            let menuWidth = WorkbenchPaletteLayout.menuSize.width
+            let anchor = CGRect(x: header.maxX - menuWidth, y: header.midY - triggerSize / 2,
+                                width: menuWidth, height: triggerSize)
+            let menu = WorkbenchPaletteLayout.menuFrame(relativeTo: anchor)
+            let firstCardTop = header.maxY + WorkbenchPaletteLayout.sectionSpacing
+            XCTAssertGreaterThanOrEqual(menu.minY + 0.001, WorkbenchPaletteLayout.menuClearance)
+            XCTAssertGreaterThanOrEqual(firstCardTop - menu.maxY + 0.001, WorkbenchPaletteLayout.menuClearance)
+            XCTAssertEqual(menu.midY, anchor.midY, accuracy: 0.001)
+            XCTAssertEqual(menu.midX, anchor.midX, accuracy: 0.001)
+            XCTAssertEqual(menu.maxX, header.maxX, accuracy: 0.001)
+            let center = WorkbenchPaletteLayout.position(of: .center, isExpanded: false)
+            XCTAssertEqual(center, WorkbenchPaletteLayout.position(of: .center, isExpanded: true))
+            for slot in WorkbenchPaletteLayout.Slot.allCases where slot != .center {
+                let miniature = WorkbenchPaletteLayout.position(of: slot, isExpanded: false)
+                let expanded = WorkbenchPaletteLayout.position(of: slot, isExpanded: true)
+                XCTAssertLessThan(hypot(miniature.x - center.x, miniature.y - center.y),
+                                  hypot(expanded.x - center.x, expanded.y - center.y))
+            }
+        }
+    }
+
+    func testWorkbenchThemeSwatchesMatchThePaletteAndFitToTheLeftOfYellow() {
+        let slotThemes = WorkbenchPaletteLayout.Slot.allCases.map(\.theme)
+        XCTAssertEqual(WorkbenchTheme.allCases.first, WorkbenchTheme.none)
+        XCTAssertEqual(Array(WorkbenchTheme.allCases.dropFirst()), slotThemes)
+        XCTAssertEqual(Set(slotThemes).count, 7)
+        XCTAssertEqual(WorkbenchPaletteLayout.Slot.themePicker.theme, .creamYellow)
+
+        for width: CGFloat in [872, 1200] {
+            let inset = WorkbenchPaletteLayout.contentInset
+            let header = CGRect(x: inset, y: inset, width: width, height: WorkbenchPaletteLayout.headerMinHeight)
+            let menuSize = WorkbenchPaletteLayout.menuSize
+            let anchor = CGRect(x: header.maxX - menuSize.width, y: header.minY, width: menuSize.width, height: header.height)
+            let menu = WorkbenchPaletteLayout.menuFrame(relativeTo: anchor)
+            let row = WorkbenchPaletteLayout.themeRowFrame(relativeTo: menu)
+            XCTAssertEqual(row.midY, menu.midY, accuracy: 0.001)
+            XCTAssertEqual(menu.minX - row.maxX, WorkbenchPaletteLayout.themeRowGap, accuracy: 0.001)
+            XCTAssertTrue(header.contains(row))
+        }
+    }
+
+    @MainActor
+    func testWorkbenchThemeSwatchRowRendersEightSquaresAndMarksTheCurrentTheme() throws {
+        let side = WorkbenchPaletteLayout.themeSwatchSide
+        let spacing = WorkbenchPaletteLayout.themeSwatchSpacing
+        let themes = WorkbenchTheme.allCases
+        let hexSize = WorkbenchPaletteLayout.tileSize(isExpanded: true)
+        for appearance in [ColorScheme.light, .dark] {
+            let palette = try renderIcon(WorkbenchPalette(isExpanded: true, petToggleTitle: "收起桌宠", isPetEnabled: true,
+                                                        onToggle: {}, onSelect: {})
+                .environment(\.colorScheme, appearance))
+            let defaultRow = try renderIcon(WorkbenchThemeSwatchRow(selection: .constant(.none))
+                .environment(\.colorScheme, appearance))
+            let selectedRow = try renderIcon(WorkbenchThemeSwatchRow(selection: .constant(.mintGreen))
+                .environment(\.colorScheme, appearance))
+            XCTAssertEqual(defaultRow.pixelsWide, Int((side * CGFloat(themes.count) + spacing * CGFloat(themes.count - 1)) * 2))
+            XCTAssertEqual(defaultRow.pixelsHigh, Int(side * 2))
+            XCTAssertGreaterThan(try XCTUnwrap(defaultRow.colorAt(x: 12, y: 12)).alphaComponent, 0.99)
+            let center = Int(side)
+            let background = try XCTUnwrap(defaultRow.colorAt(x: 12, y: center)?.usingColorSpace(.sRGB))
+            for row in [defaultRow, selectedRow] {
+                let slash = try XCTUnwrap(row.colorAt(x: center, y: center)?.usingColorSpace(.sRGB))
+                XCTAssertGreaterThan(colorDistance(slash, background), 0.15,
+                                     "The reset icon should be visible whether or not it is selected")
+                XCTAssertLessThan(abs(slash.redComponent - slash.blueComponent), 0.09,
+                                  "The reset icon should stay neutral")
+            }
+            for (index, theme) in themes.enumerated() where theme != .none {
+                let x = Int((CGFloat(index) * (side + spacing) + side / 2) * 2)
+                let y = defaultRow.pixelsHigh / 2
+                let slot = try XCTUnwrap(WorkbenchPaletteLayout.Slot.allCases.first { $0.theme == theme })
+                let hex = WorkbenchPaletteLayout.position(of: slot, isExpanded: true)
+                // Compare the same relative positions, clear of the hexagons' glyphs.
+                for fraction in [-0.30, 0.30] {
+                    let sampleX = x + Int(side * 2 * fraction)
+                    let sampleY = y + Int(side * 2 * fraction / 2)
+                    let squareColor = try XCTUnwrap(defaultRow.colorAt(x: sampleX, y: sampleY)?.usingColorSpace(.sRGB))
+                    let paletteColor = try XCTUnwrap(palette.colorAt(x: Int((hex.x + hexSize.width * fraction) * 2),
+                                                                  y: Int((hex.y + hexSize.height * fraction / 2) * 2))?
+                        .usingColorSpace(.sRGB))
+                    XCTAssertLessThan(colorDistance(squareColor, paletteColor), 0.025, theme.title)
+                }
+                let tile = try XCTUnwrap(defaultRow.colorAt(x: x, y: y)?.usingColorSpace(.sRGB))
+                if theme == .mintGreen {
+                    var markPixels = 0
+                    for yy in (y - 10)...(y + 10) {
+                        for xx in (x - 12)...(x + 12) {
+                            let pixel = try XCTUnwrap(selectedRow.colorAt(x: xx, y: yy)?.usingColorSpace(.sRGB))
+                            let unmarked = try XCTUnwrap(defaultRow.colorAt(x: xx, y: yy)?.usingColorSpace(.sRGB))
+                            if colorDistance(pixel, unmarked) > 0.30 { markPixels += 1 }
+                        }
+                    }
+                    XCTAssertGreaterThan(markPixels, 12, "选中的色块应显示勾选标记")
+                } else {
+                    let unselected = try XCTUnwrap(selectedRow.colorAt(x: x, y: y)?.usingColorSpace(.sRGB))
+                    XCTAssertLessThan(colorDistance(tile, unselected), 0.015, theme.title)
+                }
+            }
         }
     }
 
@@ -886,35 +984,76 @@ final class StrongReminderTests: XCTestCase {
     func testWorkbenchPaletteRendersAllSevenHexagonsWithoutABackplate() throws {
         let pitch = WorkbenchPaletteLayout.tileWidth + WorkbenchPaletteLayout.menuGap
         for appearance in [ColorScheme.light, .dark] {
-            let bitmap = try renderIcon(WorkbenchPalette(petToggleTitle: "收起桌宠", isPetEnabled: true) {}
+            let bitmap = try renderIcon(WorkbenchPalette(isExpanded: true, petToggleTitle: "收起桌宠", isPetEnabled: true,
+                                                        onToggle: {}, onSelect: {})
                 .environment(\.colorScheme, appearance))
-            var colors: [NSColor] = []
-            for slot in WorkbenchPaletteLayout.Slot.allCases {
+            let miniature = try renderIcon(WorkbenchPalette(isExpanded: false, petToggleTitle: "收起桌宠", isPetEnabled: true,
+                                                           onToggle: {}, onSelect: {})
+                .environment(\.colorScheme, appearance))
+            var expandedColors: [NSColor] = []
+            var miniatureColors: [NSColor] = []
+            let slots = WorkbenchPaletteLayout.Slot.allCases
+            for slot in slots {
                 let offset = slot.offset(pitch: pitch)
-                // Sample clear of the desk-pet symbol so every swatch is measured the same way.
-                let x = bitmap.pixelsWide / 2 + Int(offset.width * 2) + 22
-                let y = bitmap.pixelsHigh / 2 + Int(offset.height * 2)
+                // Sample the same relative point in both sizes, away from the interactive glyphs.
+                let x = bitmap.pixelsWide / 2 + Int(offset.width * 2) + 20
+                let y = bitmap.pixelsHigh / 2 + Int(offset.height * 2) + 14
                 let color = try XCTUnwrap(bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB))
                 XCTAssertGreaterThan(color.alphaComponent, 0.95, "\(slot) should be filled")
                 XCTAssertGreaterThan(min(color.redComponent, color.greenComponent, color.blueComponent), 0.50,
                                      "\(slot) should remain a light swatch")
-                for other in colors {
-                    let distance = hypot(hypot(color.redComponent - other.redComponent,
-                                               color.greenComponent - other.greenComponent),
-                                         color.blueComponent - other.blueComponent)
-                    XCTAssertGreaterThan(distance, 0.05, "\(slot) should have a distinct tint")
+                for other in expandedColors {
+                    XCTAssertGreaterThan(colorDistance(color, other), 0.05, "\(slot) should have a distinct tint")
                 }
-                colors.append(color)
+                expandedColors.append(color)
+
+                let small = WorkbenchPaletteLayout.position(of: slot, isExpanded: false)
+                let miniatureColor = try XCTUnwrap(miniature.colorAt(x: Int(small.x * 2) + 4, y: Int(small.y * 2) + 3)?
+                    .usingColorSpace(.sRGB))
+                XCTAssertGreaterThan(miniatureColor.alphaComponent, 0.95, "\(slot) should be visible before opening")
+                miniatureColors.append(miniatureColor)
+            }
+            for (index, color) in miniatureColors.enumerated() {
+                // The smaller reflection rasterizes differently; the corresponding tint must still be the closest.
+                let distances = expandedColors.map { colorDistance(color, $0) }
+                XCTAssertLessThan(distances[index], 0.06)
+                XCTAssertEqual(distances.firstIndex(of: try XCTUnwrap(distances.min())), index,
+                               "\(slots[index]) should retain its tint when expanded")
             }
             XCTAssertLessThan(bitmap.colorAt(x: 2, y: 2)?.alphaComponent ?? 1, 0.05)
+            XCTAssertLessThan(miniature.colorAt(x: miniature.pixelsWide / 2 - 36, y: miniature.pixelsHigh / 2 - 36)?
+                .alphaComponent ?? 1, 0.05)
             let gapX = bitmap.pixelsWide / 2 + Int(pitch)
             XCTAssertLessThan(bitmap.colorAt(x: gapX, y: bitmap.pixelsHigh / 2)?.alphaComponent ?? 1, 0.50)
         }
     }
 
     @MainActor
+    func testWorkbenchPaletteCenterUsesAnUnmarkedSwatchDistinctFromTheWorkbench() throws {
+        for appearance in [ColorScheme.light, .dark] {
+            let backdrop = WorkbenchSurface().frame(width: 240, height: 180)
+            let background = try renderIcon(backdrop.environment(\.colorScheme, appearance))
+            let bitmap = try renderIcon(backdrop.overlay {
+                WorkbenchPalette(isExpanded: true, petToggleTitle: "收起桌宠", isPetEnabled: true,
+                                 onToggle: {}, onSelect: {})
+            }.environment(\.colorScheme, appearance))
+            let x = bitmap.pixelsWide / 2
+            let y = bitmap.pixelsHigh / 2
+            let center = try XCTUnwrap(bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB))
+            let base = try XCTUnwrap(background.colorAt(x: x, y: y)?.usingColorSpace(.sRGB))
+            XCTAssertGreaterThan(colorDistance(center, base), 0.18)
+            for dx in [-20, 20] {
+                let neighbor = try XCTUnwrap(bitmap.colorAt(x: x + dx, y: y)?.usingColorSpace(.sRGB))
+                XCTAssertLessThan(colorDistance(center, neighbor), 0.08,
+                                  "The center should only show the swatch and its glass reflection")
+            }
+        }
+    }
+
+    @MainActor
     func testWorkbenchPaletteIdleGlowFadesOutsideTheHexagons() throws {
-        let palette = WorkbenchPalette(petToggleTitle: "开启桌宠", isPetEnabled: false) {}
+        let palette = WorkbenchPalette(isExpanded: true, petToggleTitle: "开启桌宠", isPetEnabled: false,
+                                       onToggle: {}, onSelect: {})
         let bitmap = try renderIcon(palette.padding(12))
         let y = bitmap.pixelsHigh / 2
         let nearEdge = try XCTUnwrap(bitmap.colorAt(x: 22, y: y)).alphaComponent
@@ -922,6 +1061,107 @@ final class StrongReminderTests: XCTestCase {
         XCTAssertGreaterThan(nearEdge, 0.02)
         XCTAssertLessThan(nearEdge, 0.40)
         XCTAssertLessThan(fartherOut, nearEdge)
+    }
+
+    @MainActor
+    func testWorkbenchGlassCardHasTopReflectionAndAnOpaqueAccessibilityFallback() throws {
+        for appearance in [ColorScheme.light, .dark] {
+            let shape = RoundedRectangle(cornerRadius: 18)
+            // ImageRenderer flattens system materials to an opaque placeholder, so sample the reflection on its own.
+            let reflection = try renderIcon(shape.fill(WorkbenchGlassSurface<RoundedRectangle>.reflection(in: appearance))
+                .frame(width: 300, height: 120))
+            let fallback = try renderIcon(WorkbenchGlassSurface(shape: shape, isOpaque: true)
+                .frame(width: 300, height: 120).environment(\.colorScheme, appearance))
+            let centerX = reflection.pixelsWide / 2
+            let highlight = try XCTUnwrap(reflection.colorAt(x: centerX, y: 10))
+            let lowerBody = try XCTUnwrap(reflection.colorAt(x: centerX, y: 210))
+            XCTAssertGreaterThan(highlight.alphaComponent - lowerBody.alphaComponent, 0.05)
+            XCTAssertLessThan(lowerBody.alphaComponent, 0.35)
+
+            let solid = try XCTUnwrap(fallback.colorAt(x: centerX, y: 100)?.usingColorSpace(.sRGB))
+            XCTAssertEqual(solid.alphaComponent, 1, accuracy: 0.005)
+            XCTAssertLessThan(abs(solid.blueComponent - solid.redComponent), 0.08)
+            if appearance == .light {
+                XCTAssertGreaterThan(solid.redComponent, 0.90)
+            } else {
+                XCTAssertLessThan(solid.blueComponent, 0.35)
+            }
+        }
+    }
+
+    @MainActor
+    func testWorkbenchActionChromeOnlyColorsTheEdgeOnHover() throws {
+        let tones: [WorkbenchAccent] = [.batchAccess, .customs, .randomClock, .strongReminder]
+        for appearance in [ColorScheme.light, .dark] {
+            let neutral = try renderIcon(WorkbenchActionChrome(tone: .batchAccess)
+                .frame(width: 56, height: 28).environment(\.colorScheme, appearance))
+            for tone in tones {
+                let chrome = WorkbenchActionChrome(tone: tone)
+                let idle = try renderIcon(chrome.frame(width: 56, height: 28).environment(\.colorScheme, appearance))
+                let hover = try renderIcon(WorkbenchActionChrome(tone: tone, isHighlighted: true)
+                    .frame(width: 56, height: 28).environment(\.colorScheme, appearance))
+                let edge = try XCTUnwrap(idle.colorAt(x: 56, y: 55)?.usingColorSpace(.sRGB))
+                let baseline = try XCTUnwrap(neutral.colorAt(x: 56, y: 55)?.usingColorSpace(.sRGB))
+                let highlighted = try XCTUnwrap(hover.colorAt(x: 56, y: 55)?.usingColorSpace(.sRGB))
+                XCTAssertLessThan(colorDistance(edge, baseline), 0.01)
+                XCTAssertLessThan(abs(edge.blueComponent - edge.redComponent), 0.02)
+                XCTAssertGreaterThan(highlighted.alphaComponent - edge.alphaComponent, 0.3)
+                let swatch = try renderIcon(tone.color(in: appearance).frame(width: 4, height: 4))
+                let theme = try XCTUnwrap(swatch.colorAt(x: 4, y: 4)?.usingColorSpace(.sRGB))
+                XCTAssertLessThan(colorDistance(highlighted, theme), 0.08)
+
+                let idleBody = try XCTUnwrap(idle.colorAt(x: 56, y: 42))
+                let hoverBody = try XCTUnwrap(hover.colorAt(x: 56, y: 42))
+                XCTAssertLessThan(idleBody.alphaComponent, 0.14)
+                XCTAssertEqual(hoverBody.alphaComponent, idleBody.alphaComponent, accuracy: 0.005)
+            }
+        }
+    }
+
+    @MainActor
+    func testWorkbenchActionHoverGlowFadesOutsideTheCapsuleWithoutTintingItsInterior() throws {
+        for appearance in [ColorScheme.light, .dark] {
+            for tone in [WorkbenchAccent.batchAccess, .customs, .randomClock, .strongReminder] {
+                let edgeOnly = try renderIcon(WorkbenchActionChrome(tone: tone, isHighlighted: true)
+                    .frame(width: 56, height: 28).padding(10).environment(\.colorScheme, appearance))
+                let hover = try renderIcon(WorkbenchActionChrome(tone: tone, isHighlighted: true, showsHoverGlow: true)
+                    .frame(width: 56, height: 28).padding(10).environment(\.colorScheme, appearance))
+                XCTAssertEqual(hover.pixelsWide, edgeOnly.pixelsWide)
+                XCTAssertEqual(hover.pixelsHigh, edgeOnly.pixelsHigh)
+                let x = hover.pixelsWide / 2
+                let near = try XCTUnwrap(hover.colorAt(x: x, y: 17)?.usingColorSpace(.sRGB))
+                let far = try XCTUnwrap(hover.colorAt(x: x, y: 5))
+                XCTAssertLessThan(try XCTUnwrap(edgeOnly.colorAt(x: x, y: 17)).alphaComponent, 0.01)
+                XCTAssertGreaterThan(near.alphaComponent, 0.025)
+                XCTAssertLessThan(near.alphaComponent, 0.35)
+                XCTAssertLessThan(far.alphaComponent, near.alphaComponent)
+                let accent = try renderIcon(tone.color(in: appearance).frame(width: 4, height: 4))
+                let theme = try XCTUnwrap(accent.colorAt(x: 4, y: 4)?.usingColorSpace(.sRGB))
+                XCTAssertLessThan(colorDistance(near, theme), 0.11)
+                for y in [24, 48] {
+                    let neutral = try XCTUnwrap(edgeOnly.colorAt(x: x, y: y)?.usingColorSpace(.sRGB))
+                    let glowing = try XCTUnwrap(hover.colorAt(x: x, y: y)?.usingColorSpace(.sRGB))
+                    XCTAssertEqual(neutral.alphaComponent, glowing.alphaComponent, accuracy: 0.005)
+                    XCTAssertLessThan(colorDistance(neutral, glowing), 0.01)
+                }
+            }
+        }
+    }
+
+    @MainActor
+    func testWorkbenchActionFocusRingRendersOutsideTheNeutralEdge() throws {
+        for appearance in [ColorScheme.light, .dark] {
+            var alphas: [CGFloat] = []
+            for focused in [false, true] {
+                let bitmap = try renderIcon(WorkbenchActionChrome(tone: .randomClock, isFocused: focused)
+                    .frame(width: 56, height: 28).padding(6).environment(\.colorScheme, appearance))
+                XCTAssertEqual(bitmap.pixelsWide, 136)
+                XCTAssertEqual(bitmap.pixelsHigh, 80)
+                alphas.append(try XCTUnwrap(bitmap.colorAt(x: 68, y: 7)).alphaComponent)
+            }
+            XCTAssertLessThan(alphas[0], 0.01)
+            XCTAssertGreaterThan(alphas[1], 0.9)
+        }
     }
 
     func testWorkbenchIconMetricsRestoreFullSizeReminderStyle() {
@@ -1048,44 +1288,70 @@ final class StrongReminderTests: XCTestCase {
     }
 
     @MainActor
-    func testAllWorkbenchIconsShareGradientAndKeepDistinctColoredSymbols() throws {
-        let icons: [(AnyView, [(CGFloat, CGFloat, CGFloat)])] = [
-            (AnyView(BatchAccessWorkbenchIcon()), [(0.94, 0.38, 0.17)]),
-            (AnyView(CustomsWorkbenchIcon()), [(0.10, 0.48, 0.62)]),
-            (AnyView(RandomClockWorkbenchIcon()), [(0.28, 0.62, 0.85)]),
-            (AnyView(StrongReminderIcon()), [(0.20, 0.68, 0.38), (0.18, 0.53, 0.93), (0.96, 0.55, 0.16)])
+    func testWorkbenchIconsKeepDistinctReadableSymbolsInBothAppearances() throws {
+        let icons: [(AnyView, WorkbenchAccent)] = [
+            (AnyView(BatchAccessWorkbenchIcon()), .batchAccess),
+            (AnyView(CustomsWorkbenchIcon()), .customs),
+            (AnyView(RandomClockWorkbenchIcon()), .randomClock)
         ]
-        var background: NSColor?
-        for (index, (icon, colors)) in icons.enumerated() {
-            let bitmap = try renderIcon(icon.frame(width: 44, height: 44))
-            let sample = try XCTUnwrap(bitmap.colorAt(x: 44, y: 8)?.usingColorSpace(.sRGB))
-            if let background {
-                XCTAssertEqual(sample.redComponent, background.redComponent, accuracy: 0.01)
-                XCTAssertEqual(sample.greenComponent, background.greenComponent, accuracy: 0.01)
-                XCTAssertEqual(sample.blueComponent, background.blueComponent, accuracy: 0.01)
-            } else { background = sample }
-            XCTAssertGreaterThan(sample.redComponent, 0.8)
-            XCTAssertGreaterThan(sample.greenComponent, 0.8)
-            XCTAssertGreaterThan(sample.blueComponent, 0.9)
-            for (red, green, blue) in colors {
-                // Calibrate through the same renderer: HDR/color management can transform sRGB values.
-                let swatch = try renderIcon(Color(.sRGB, red: red, green: green, blue: blue)
-                    .frame(width: 4, height: 4))
+        for appearance in [ColorScheme.light, .dark] {
+            var accents: [NSColor] = []
+            for (icon, tone) in icons {
+                let bitmap = try renderIcon(icon.frame(width: 44, height: 44).environment(\.colorScheme, appearance))
+                let tile = try XCTUnwrap(bitmap.colorAt(x: 44, y: 76)?.usingColorSpace(.sRGB))
+                let swatch = try renderIcon(tone.color(in: appearance).frame(width: 4, height: 4))
                 let expected = try XCTUnwrap(swatch.colorAt(x: 4, y: 4)?.usingColorSpace(.sRGB))
+                let luminances = [relativeLuminance(tile), relativeLuminance(expected)].sorted()
+                XCTAssertGreaterThan((luminances[1] + 0.05) / (luminances[0] + 0.05), 3, "\(tone)")
+                XCTAssertTrue(accents.allSatisfy { colorDistance($0, expected) > 0.16 })
+                accents.append(expected)
+
                 var matchingPixels = 0
                 for y in 12..<76 {
                     for x in 12..<76 {
                         guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
-                        if abs(color.redComponent - expected.redComponent) < 0.06 &&
-                            abs(color.greenComponent - expected.greenComponent) < 0.06 &&
-                            abs(color.blueComponent - expected.blueComponent) < 0.06 {
-                            matchingPixels += 1
-                        }
+                        if colorDistance(color, expected) < 0.08 { matchingPixels += 1 }
                     }
                 }
-                XCTAssertGreaterThan(matchingPixels, 4, "图标 \(index) 的识别色 (\(red), \(green), \(blue)) 必须可见")
+                XCTAssertGreaterThan(matchingPixels, 4, "\(tone) 的识别色必须可见")
             }
         }
+    }
+
+    @MainActor
+    func testStrongReminderIconUsesGreenBlueAndOrangeInBothAppearances() throws {
+        let tones: [StrongReminderButtonTone] = [.green, .blue, .orange]
+        for appearance in [ColorScheme.light, .dark] {
+            for size: CGFloat in [44, 36] {
+                let bitmap = try renderIcon(StrongReminderIcon().frame(width: size, height: size)
+                    .environment(\.colorScheme, appearance))
+                let tile = try XCTUnwrap(bitmap.colorAt(x: bitmap.pixelsWide / 2, y: 5)?.usingColorSpace(.sRGB))
+                for (index, tone) in tones.enumerated() {
+                    let swatch = try renderIcon((appearance == .dark ? tone.color : tone.ink).frame(width: 4, height: 4))
+                    let expected = try XCTUnwrap(swatch.colorAt(x: 4, y: 4)?.usingColorSpace(.sRGB))
+                    // Sample the middle of each colored line, clear of its rounded ends and leading symbol.
+                    let x = Int(54 * size / 44)
+                    let y = Int(CGFloat(24 + index * 20) * size / 44)
+                    let actual = try XCTUnwrap(bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB))
+                    XCTAssertLessThan(colorDistance(actual, expected), 0.08, "\(tone), \(appearance), \(size)pt")
+                    let luminances = [relativeLuminance(tile), relativeLuminance(actual)].sorted()
+                    XCTAssertGreaterThan((luminances[1] + 0.05) / (luminances[0] + 0.05), 3)
+                }
+            }
+        }
+    }
+
+    private func colorDistance(_ lhs: NSColor, _ rhs: NSColor) -> CGFloat {
+        hypot(hypot(lhs.redComponent - rhs.redComponent, lhs.greenComponent - rhs.greenComponent),
+              lhs.blueComponent - rhs.blueComponent)
+    }
+
+    private func relativeLuminance(_ color: NSColor) -> CGFloat {
+        func linear(_ channel: CGFloat) -> CGFloat {
+            channel <= 0.04045 ? channel / 12.92 : pow((channel + 0.055) / 1.055, 2.4)
+        }
+        return 0.2126 * linear(color.redComponent) + 0.7152 * linear(color.greenComponent)
+            + 0.0722 * linear(color.blueComponent)
     }
 
     @MainActor
@@ -1503,41 +1769,71 @@ final class StrongReminderTests: XCTestCase {
     }
 
     @MainActor
-    func testWorkbenchAndDockedEditorUseSameActiveWithinWindowMaterial() async throws {
-        _ = NSApplication.shared
-        let (store, defaults, suite) = try makeStore(alertCoordinator: AlertSpy())
-        let launcher = StrongReminderWindowLauncher(store: store)
-        let host = NSHostingController(rootView: WorkbenchSurface(keepsActiveAppearance: true))
-        let parent = NSWindow(contentViewController: host)
-        parent.isReleasedWhenClosed = false
-        parent.setContentSize(NSSize(width: 920, height: 720))
-        defer {
-            launcher.closeWindow()
-            parent.close()
-            store.stop()
-            defaults.removePersistentDomain(forName: suite)
+    func testWorkbenchBackdropDoesNotShiftAcrossDockedWidthsOrFocusChanges() throws {
+        for appearance in [ColorScheme.light, .dark] {
+            let surface = WorkbenchSurface().environment(\.colorScheme, appearance)
+            let wide = try renderIcon(surface.frame(width: 920, height: 160).environment(\.controlActiveState, .active))
+            let narrow = try renderIcon(surface.frame(width: 360, height: 160).environment(\.controlActiveState, .inactive))
+            let top = try XCTUnwrap(wide.colorAt(x: 100, y: 8)?.usingColorSpace(.sRGB))
+            let bottom = try XCTUnwrap(wide.colorAt(x: 100, y: 310)?.usingColorSpace(.sRGB))
+            XCTAssertGreaterThan(relativeLuminance(top), relativeLuminance(bottom) + 0.012)
+            for y in [8, 160, 310] {
+                let left = try XCTUnwrap(wide.colorAt(x: wide.pixelsWide - 2, y: y)?.usingColorSpace(.sRGB))
+                let right = try XCTUnwrap(narrow.colorAt(x: 1, y: y)?.usingColorSpace(.sRGB))
+                XCTAssertEqual(left.alphaComponent, 1, accuracy: 0.005)
+                XCTAssertLessThan(colorDistance(left, right), 0.01)
+                XCTAssertLessThan(abs(left.blueComponent - left.redComponent), 0.08)
+            }
         }
-        launcher.showWindow(attachedTo: parent)
-        try await Task.sleep(for: .milliseconds(100))
-        parent.contentView?.layoutSubtreeIfNeeded()
-        launcher.editorWindow?.contentView?.layoutSubtreeIfNeeded()
-        let mainMaterial = try XCTUnwrap(findMaterial(in: parent.contentView))
-        let editorMaterial = try XCTUnwrap(findMaterial(in: launcher.editorWindow?.contentView))
-        XCTAssertEqual(mainMaterial.material, editorMaterial.material)
-        XCTAssertEqual(mainMaterial.blendingMode, .withinWindow)
-        XCTAssertEqual(editorMaterial.blendingMode, .withinWindow)
-        XCTAssertEqual(mainMaterial.state, .active)
-        XCTAssertEqual(editorMaterial.state, .active)
     }
 
     @MainActor
-    private func findMaterial(in view: NSView?) -> NSVisualEffectView? {
-        guard let view else { return nil }
-        if let material = view as? NSVisualEffectView { return material }
-        for child in view.subviews {
-            if let material = findMaterial(in: child) { return material }
+    func testWorkbenchThemesTintTheBackdropWithoutLosingLightOrDarkContrast() throws {
+        for appearance in [ColorScheme.light, .dark] {
+            let base = try renderIcon(WorkbenchSurface().frame(width: 180, height: 180).environment(\.colorScheme, appearance))
+            let reset = try renderIcon(WorkbenchSurface(theme: .none).frame(width: 180, height: 180)
+                .environment(\.colorScheme, appearance))
+            let palette = try renderIcon(WorkbenchPalette(isExpanded: true, petToggleTitle: "收起桌宠", isPetEnabled: true,
+                                                        onToggle: {}, onSelect: {})
+                .environment(\.colorScheme, appearance))
+            let x = base.pixelsWide / 2
+            let sampleRows = [12, 180, 345]
+            let defaultColors = try sampleRows.map { y in
+                let neutral = try XCTUnwrap(base.colorAt(x: x, y: y)?.usingColorSpace(.sRGB))
+                let restored = try XCTUnwrap(reset.colorAt(x: x, y: y)?.usingColorSpace(.sRGB))
+                XCTAssertLessThan(colorDistance(neutral, restored), 0.005)
+                return neutral
+            }
+
+            var renderedThemes: [NSColor] = []
+            for theme in WorkbenchTheme.allCases where theme != .none {
+                let themed = try renderIcon(WorkbenchSurface(theme: theme).frame(width: 180, height: 180)
+                    .environment(\.colorScheme, appearance))
+                let slot = try XCTUnwrap(WorkbenchPaletteLayout.Slot.allCases.first { $0.theme == theme })
+                let hex = WorkbenchPaletteLayout.position(of: slot, isExpanded: true)
+                let tint = try XCTUnwrap(palette.colorAt(x: Int(hex.x * 2) + 20, y: Int(hex.y * 2) + 14)?.usingColorSpace(.sRGB))
+                for (index, y) in sampleRows.enumerated() {
+                    let color = try XCTUnwrap(themed.colorAt(x: x, y: y)?.usingColorSpace(.sRGB))
+                    let neutral = defaultColors[index]
+                    XCTAssertEqual(color.alphaComponent, 1, accuracy: 0.005)
+                    let strength = colorDistance(color, neutral) / colorDistance(neutral, tint)
+                    // The dark header stays near neutral; the tint should become visible farther down.
+                    let minimum = appearance == .light ? 0.10 : (index == 0 ? 0.01 : 0.045)
+                    XCTAssertGreaterThan(strength, minimum, "\(theme.title), \(appearance), row \(y)")
+                    XCTAssertLessThan(strength, appearance == .light ? 0.46 : 0.23, theme.title)
+                    XCTAssertLessThan(colorDistance(color, tint), colorDistance(neutral, tint), theme.title)
+                    let luminance = relativeLuminance(color)
+                    let contrast = appearance == .light ? (luminance + 0.05) / 0.05 : 1.05 / (luminance + 0.05)
+                    XCTAssertGreaterThan(contrast, 7, theme.title)
+                    if index == 1 { renderedThemes.append(color) }
+                }
+            }
+            for (index, color) in renderedThemes.enumerated() {
+                for other in renderedThemes.dropFirst(index + 1) {
+                    XCTAssertGreaterThan(colorDistance(color, other), 0.01)
+                }
+            }
         }
-        return nil
     }
 
     private var calendar: Calendar {

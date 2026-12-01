@@ -15,29 +15,26 @@ struct BatchAccessFeatureView: View {
                 }
                 Spacer()
                 Button("使用") { BatchAccessWindowLauncher.showWindow() }
-                    .buttonStyle(.borderedProminent)
+                    .modifier(WorkbenchActionStyle(tone: .batchAccess))
             }
             Text("导入 cURL，编辑 URL、参数和 Body，实时同步请求并查看单次或批量响应。")
                 .font(.system(size: 13)).foregroundStyle(.secondary)
         }
         .padding(20)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
-        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Color.white.opacity(0.55), lineWidth: 1))
-        .shadow(color: BatchAccessStyle.accent.opacity(0.10), radius: 18, y: 8)
-        .tint(BatchAccessStyle.accent)
+        .modifier(WorkbenchCardStyle())
     }
 }
 
 struct BatchAccessWorkbenchIcon: View {
     var body: some View {
-        WorkbenchIconTile(accent: BatchAccessStyle.accent) { _ in
+        WorkbenchIconTile(tone: .batchAccess) { _, accent in
             Canvas { context, size in
                 let scale = min(size.width, size.height) / 256
                 context.translateBy(x: 0, y: size.height)
                 context.scaleBy(x: scale, y: -scale)
                 context.stroke(Path(ellipseIn: CGRect(x: 66, y: 66, width: 124, height: 124)),
-                               with: .color(BatchAccessStyle.accent), lineWidth: 9)
+                               with: .color(accent), lineWidth: 9)
                 var bolt = Path()
                 bolt.move(to: CGPoint(x: 142, y: 176))
                 for point in [CGPoint(x: 99, y: 122), CGPoint(x: 126, y: 122),
@@ -46,7 +43,7 @@ struct BatchAccessWorkbenchIcon: View {
                     bolt.addLine(to: point)
                 }
                 bolt.closeSubpath()
-                context.fill(bolt, with: .color(BatchAccessStyle.accent))
+                context.fill(bolt, with: .color(accent))
             }
         }
     }

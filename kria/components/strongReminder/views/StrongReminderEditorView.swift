@@ -130,13 +130,7 @@ struct StrongReminderEditorView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background {
-            ZStack {
-                WorkbenchSurface(keepsActiveAppearance: true)
-                Color.white.opacity(colorScheme == .dark ? 0.04 : 0.18)
-            }
-            .allowsHitTesting(false)
-        }
+        .background(WorkbenchSurface())
         .overlay(alignment: .leading) {
             Rectangle().fill(Color.primary.opacity(0.10)).frame(width: 1)
                 .allowsHitTesting(false)

@@ -6,16 +6,17 @@ private enum RandomClockStyle {
 
 struct RandomClockWorkbenchIcon: View {
     var body: some View {
-        WorkbenchIconTile(accent: RandomClockStyle.accent) { scale in
+        WorkbenchIconTile(tone: .randomClock) { scale, accent in
             Image(systemName: "alarm.fill")
                 .font(.system(size: WorkbenchIconMetrics.symbolSize * scale, weight: .semibold))
-                .foregroundStyle(RandomClockStyle.accent)
+                .foregroundStyle(accent)
         }
     }
 }
 
 struct RandomClockCardView: View {
     @ObservedObject var randomClockViewModel: RandomClockViewModel
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -34,10 +35,11 @@ struct RandomClockCardView: View {
 
                 Spacer()
 
-                Toggle("开启提醒", isOn: isEnabledBinding)
-                    .font(.system(size: 12, weight: .medium))
-                    .toggleStyle(.switch)
-                    .fixedSize()
+                Button(randomClockViewModel.isEnabled ? "关闭" : "开启") {
+                    randomClockViewModel.setRandomClockEnabled(!randomClockViewModel.isEnabled)
+                }
+                .modifier(WorkbenchActionStyle(tone: .randomClock))
+                .accessibilityLabel(randomClockViewModel.isEnabled ? "关闭随机闹钟" : "开启随机闹钟")
             }
 
             HStack(spacing: 16) {
@@ -48,10 +50,7 @@ struct RandomClockCardView: View {
         }
         .padding(20)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
-        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Color.white.opacity(0.55), lineWidth: 1))
-        .shadow(color: RandomClockStyle.accent.opacity(0.10), radius: 18, y: 8)
-        .tint(RandomClockStyle.accent)
+        .modifier(WorkbenchCardStyle())
     }
 
     private var configurationView: some View {
@@ -75,14 +74,18 @@ struct RandomClockCardView: View {
         .font(.system(size: 14, weight: .medium))
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 10))
+        .background(Color.primary.opacity(colorScheme == .dark ? 0.05 : 0.035), in: RoundedRectangle(cornerRadius: 10))
+        .overlay {
+            RoundedRectangle(cornerRadius: 10).strokeBorder(Color.primary.opacity(0.08))
+                .allowsHitTesting(false)
+        }
         .help("支持 1～120 分钟，区间调整将在下一轮提醒生效。")
     }
 
     private var statusView: some View {
         HStack(spacing: 6) {
             Circle()
-                .fill(randomClockViewModel.isEnabled ? Color.green : Color.secondary)
+                .fill(randomClockViewModel.isEnabled ? WorkbenchAccent.customs.color(in: colorScheme) : Color.secondary)
                 .frame(width: 6, height: 6)
                 .accessibilityHidden(true)
             Text(randomClockViewModel.statusText)
@@ -91,13 +94,6 @@ struct RandomClockCardView: View {
         }
         .fixedSize(horizontal: true, vertical: false)
         .accessibilityElement(children: .combine)
-    }
-
-    private var isEnabledBinding: Binding<Bool> {
-        Binding(
-            get: { randomClockViewModel.isEnabled },
-            set: { randomClockViewModel.setRandomClockEnabled($0) }
-        )
     }
 
     private var minMinutesBinding: Binding<Int> {

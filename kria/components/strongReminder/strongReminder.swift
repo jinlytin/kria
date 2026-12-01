@@ -23,16 +23,14 @@ struct StrongReminderFeatureView: View {
                         launcher.toggleWindow(attachedTo: workbenchWindow)
                     }
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(StrongReminderStyle.blue)
+                .modifier(WorkbenchActionStyle(tone: .strongReminder))
                 .disabled(!windowReady)
             }
             Text("提醒默认开启，收起界面不影响到期提醒，直到完成或稍后处理。")
                 .font(.system(size: 13)).foregroundStyle(.secondary)
         }
         .padding(20).frame(maxWidth: .infinity, alignment: .leading)
-        .modifier(StrongReminderPanelStyle())
-        .tint(StrongReminderStyle.accent)
+        .modifier(WorkbenchCardStyle())
         .background(StrongReminderWindowReader {
             workbenchReference.window = $0
             windowReady = $0 != nil
@@ -187,36 +185,28 @@ struct StrongReminderControlSurface: ViewModifier {
     }
 }
 
-struct StrongReminderPanelStyle: ViewModifier {
-    func body(content: Content) -> some View {
-        content
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
-            .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Color.white.opacity(0.55), lineWidth: 1))
-            .shadow(color: .cyan.opacity(0.10), radius: 18, y: 8)
-    }
-}
-
 struct StrongReminderIcon: View {
+    @Environment(\.colorScheme) private var colorScheme
+
     var body: some View {
-        WorkbenchIconTile(accent: StrongReminderStyle.accent) { _ in
+        let tones: [StrongReminderButtonTone] = [.green, .blue, .orange]
+        let colors = tones.map { colorScheme == .dark ? $0.color : $0.ink }
+        return WorkbenchIconTile(tone: .strongReminder) { _, _ in
             Canvas { context, size in
                 let scale = min(size.width, size.height) / WorkbenchIconMetrics.size
                 let origin = CGPoint(x: (size.width - 26 * scale) / 2,
                                      y: (size.height - 26 * scale) / 2)
-                let colors: [Color] = [StrongReminderStyle.green, StrongReminderStyle.blue,
-                                       StrongReminderStyle.orange]
                 for (index, color) in colors.enumerated() {
                     let y = origin.y + CGFloat(index) * 10 * scale
                     let circle = Path(ellipseIn: CGRect(x: origin.x, y: y,
                                                        width: 6 * scale, height: 6 * scale))
                     if index == 0 {
-                        context.fill(circle, with: .color(color))
                         var check = Path()
-                        check.move(to: CGPoint(x: origin.x + 1.5 * scale, y: y + 3 * scale))
-                        check.addLine(to: CGPoint(x: origin.x + 2.6 * scale, y: y + 4.1 * scale))
-                        check.addLine(to: CGPoint(x: origin.x + 4.5 * scale, y: y + 2 * scale))
-                        context.stroke(check, with: .color(.white),
-                                       style: StrokeStyle(lineWidth: 1 * scale, lineCap: .round,
+                        check.move(to: CGPoint(x: origin.x, y: y + 3 * scale))
+                        check.addLine(to: CGPoint(x: origin.x + 2.4 * scale, y: y + 5.3 * scale))
+                        check.addLine(to: CGPoint(x: origin.x + 6 * scale, y: y + 1 * scale))
+                        context.stroke(check, with: .color(color),
+                                       style: StrokeStyle(lineWidth: 1.4 * scale, lineCap: .round,
                                                           lineJoin: .round))
                     } else {
                         context.stroke(circle, with: .color(color), lineWidth: 1.2 * scale)

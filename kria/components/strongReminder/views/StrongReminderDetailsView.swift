@@ -113,12 +113,7 @@ struct StrongReminderDetailsView: View {
         .toggleStyle(.switch)
         .datePickerStyle(.field)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background {
-            ZStack {
-                WorkbenchSurface(keepsActiveAppearance: true)
-                Color.white.opacity(colorScheme == .dark ? 0.04 : 0.18)
-            }
-        }
+        .background(WorkbenchSurface())
         .tint(StrongReminderStyle.blue)
         .environment(\.controlActiveState, .active)
     }
