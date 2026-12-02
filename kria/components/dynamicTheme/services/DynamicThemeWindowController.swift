@@ -6,11 +6,14 @@ import Combine
 private final class DynamicThemeResourceLocator: NSObject {}
 
 @MainActor
-enum DynamicThemeAsset {
-    static var url: URL? {
+enum DynamicThemeAsset: String, CaseIterable {
+    case original = "workbench-character"
+    case alternate = "workbench-character-2"
+
+    var url: URL? {
         let bundles = [Bundle.main, Bundle(for: DynamicThemeResourceLocator.self)]
         for bundle in bundles {
-            if let url = bundle.url(forResource: "workbench-character", withExtension: "mov") { return url }
+            if let url = bundle.url(forResource: rawValue, withExtension: "mov") { return url }
         }
         return nil
     }
@@ -23,12 +26,13 @@ private final class DynamicThemeWindow: NSPanel {
 }
 
 @MainActor
-final class DynamicThemePlayerView: NSView {
+final class DynamicThemePlayerView: NSView, NSMenuItemValidation {
     let playerLayer = AVPlayerLayer()
     var onActivate: (() -> Void)?
     var onPlay: (() -> Void)?
     var onMove: ((NSPoint) -> Void)?
     var onHide: (() -> Void)?
+    var onSwitch: (() -> Void)?
     private struct MouseInteraction {
         let screenPoint: NSPoint
         let windowOrigin: NSPoint
@@ -63,12 +67,25 @@ final class DynamicThemePlayerView: NSView {
     // Keep all pet menu entries here so future actions can be added independently of gestures.
     private func makeContextMenu() -> NSMenu {
         let menu = NSMenu(title: "桌宠")
-        for (title, action) in [("隐藏桌宠", #selector(hidePet(_:))), ("退出", #selector(quitApplication(_:)))] {
+        let actions = [
+            ("切换桌宠", #selector(switchPet(_:))),
+            ("隐藏桌宠", #selector(hidePet(_:))),
+            ("退出", #selector(quitApplication(_:)))
+        ]
+        for (title, action) in actions {
             let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
             item.target = self
             menu.addItem(item)
         }
         return menu
+    }
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        menuItem.action != #selector(switchPet(_:)) || onSwitch != nil
+    }
+
+    @objc private func switchPet(_ sender: NSMenuItem) {
+        onSwitch?()
     }
 
     @objc private func hidePet(_ sender: NSMenuItem) {
@@ -157,16 +174,17 @@ final class DynamicThemeWindowController: NSObject, ObservableObject {
     private var needsWorkbenchActivation = false
     private var playbackGeneration = UUID()
     private var activationGeneration = UUID()
-    private var attachmentGeneration = UUID()
+    private var itemGeneration = UUID()
     private var playbackEndObserver: NSObjectProtocol?
-    private let assetURL: URL?
+    private let assetURLs: [URL]
+    private var assetIndex = 0
 
     convenience override init() {
-        self.init(assetURL: DynamicThemeAsset.url)
+        self.init(assetURLs: DynamicThemeAsset.allCases.compactMap(\.url))
     }
 
-    init(assetURL: URL?) {
-        self.assetURL = assetURL
+    init(assetURLs: [URL]) {
+        self.assetURLs = assetURLs
         super.init()
     }
 
@@ -179,8 +197,8 @@ final class DynamicThemeWindowController: NSObject, ObservableObject {
         center.addObserver(self, selector: #selector(workbenchRestored), name: NSWindow.didDeminiaturizeNotification, object: parent)
         center.addObserver(self, selector: #selector(parentWillMiniaturize), name: NSWindow.willMiniaturizeNotification, object: parent)
         center.addObserver(self, selector: #selector(parentClosed), name: NSWindow.willCloseNotification, object: parent)
-        guard themeWindow == nil, let assetURL else { return }
-        let item = AVPlayerItem(url: assetURL)
+        guard themeWindow == nil, !assetURLs.isEmpty else { return }
+        let item = AVPlayerItem(url: assetURLs[assetIndex])
         let player = AVPlayer(playerItem: item)
         player.isMuted = true
         player.actionAtItemEnd = .pause
@@ -203,23 +221,50 @@ final class DynamicThemeWindowController: NSObject, ObservableObject {
         view.onPlay = { [weak self] in self?.playAnimationOnce() }
         view.onMove = { [weak self] origin in self?.movePet(to: origin) }
         view.onHide = { [weak self] in self?.setPetEnabled(false) }
+        if assetURLs.count > 1 { view.onSwitch = { [weak self] in self?.switchPet() } }
         window.contentView = view
         self.player = player
         themeWindow = window
-        let attachment = attachmentGeneration
-        playbackEndObserver = center.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item,
-                                                queue: .main) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self, self.attachmentGeneration == attachment else { return }
-                self.animationEnded()
-            }
-        }
+        observePlaybackEnd(for: item)
         center.addObserver(self, selector: #selector(screenParametersChanged),
                            name: NSApplication.didChangeScreenParametersNotification, object: nil)
         center.addObserver(self, selector: #selector(applicationWillTerminate),
                            name: NSApplication.willTerminateNotification, object: nil)
         window.setFrame(initialFrame(beside: parent), display: true)
         refreshVisibility()
+    }
+
+    private func switchPet() {
+        guard isPetEnabled, let player, assetURLs.count > 1 else { return }
+        assetIndex = (assetIndex + 1) % assetURLs.count
+        playbackGeneration = UUID() // Ignore any seek completing for the previous video.
+        isSeeking = false
+        needsInitialPlayback = false
+        player.pause()
+        let item = AVPlayerItem(url: assetURLs[assetIndex])
+        observePlaybackEnd(for: item)
+        player.replaceCurrentItem(with: item)
+        isPlayingAnimation = true
+        refreshVisibility() // A new item starts at zero; keep the same player and window position.
+    }
+
+    private func observePlaybackEnd(for item: AVPlayerItem) {
+        stopObservingPlaybackEnd()
+        let generation = itemGeneration
+        playbackEndObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.itemGeneration == generation else { return }
+                self.animationEnded()
+            }
+        }
+    }
+
+    private func stopObservingPlaybackEnd() {
+        itemGeneration = UUID()
+        if let playbackEndObserver { NotificationCenter.default.removeObserver(playbackEndObserver) }
+        playbackEndObserver = nil
     }
 
     private func initialFrame(beside parent: NSWindow) -> NSRect {
@@ -334,10 +379,8 @@ final class DynamicThemeWindowController: NSObject, ObservableObject {
 
     func close() {
         NotificationCenter.default.removeObserver(self)
-        if let playbackEndObserver { NotificationCenter.default.removeObserver(playbackEndObserver) }
-        playbackEndObserver = nil
+        stopObservingPlaybackEnd()
         playbackGeneration = UUID()
-        attachmentGeneration = UUID()
         player?.pause()
         player?.replaceCurrentItem(with: nil)
         if let themeWindow {
@@ -347,6 +390,7 @@ final class DynamicThemeWindowController: NSObject, ObservableObject {
             view?.onPlay = nil
             view?.onMove = nil
             view?.onHide = nil
+            view?.onSwitch = nil
             view?.playerLayer.player = nil
             themeWindow.close()
         }

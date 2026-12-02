@@ -152,7 +152,7 @@ final class StrongReminderTests: XCTestCase {
 
     @MainActor
     func testDynamicThemeAssetIsBundledSilentAndHasTransparentFrames() async throws {
-        let url = try XCTUnwrap(DynamicThemeAsset.url, "人物主题必须内置，不依赖下载目录")
+        let url = try XCTUnwrap(DynamicThemeAsset.original.url, "人物主题必须内置，不依赖下载目录")
         let asset = AVURLAsset(url: url)
         let videoTracks = try await asset.loadTracks(withMediaType: .video)
         let audioTracks = try await asset.loadTracks(withMediaType: .audio)
@@ -228,6 +228,95 @@ final class StrongReminderTests: XCTestCase {
         }
         XCTAssertEqual(reader.status, .completed)
         XCTAssertEqual(frames, 121)
+    }
+
+    @MainActor
+    func testAlternateDesktopPetMattePreservesSkinAndRemovesBackgroundAndSpill() async throws {
+        let url = try XCTUnwrap(DynamicThemeAsset.alternate.url)
+        let asset = AVURLAsset(url: url)
+        let videoTracks = try await asset.loadTracks(withMediaType: .video)
+        let audioTracks = try await asset.loadTracks(withMediaType: .audio)
+        let track = try XCTUnwrap(videoTracks.first)
+        let size = try await track.load(.naturalSize)
+        let fps = try await track.load(.nominalFrameRate)
+        XCTAssertEqual(size, CGSize(width: 720, height: 970))
+        XCTAssertEqual(fps, 24)
+        XCTAssertTrue(audioTracks.isEmpty)
+
+        let reader = try AVAssetReader(asset: asset)
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
+        ])
+        reader.add(output)
+        XCTAssertTrue(reader.startReading())
+        // The narrow gaps move between strands, behind the shoulder and beside the neck holdout.
+        let gaps = [0: [(525, 420), (107, 325), (461, 894), (67, 419), (509, 512)],
+                    38: [(525, 197)], 48: [(528, 490), (125, 347), (518, 550), (84, 450)],
+                    52: [(508, 377)], 60: [(483, 330)], 84: [(546, 350)],
+                    96: [(537, 473), (128, 358), (518, 550)], 106: [(479, 329)],
+                    108: [(548, 353)], 120: [(537, 548), (57, 474), (89, 475)]]
+        // Thin seams and lower-tip gaps can acquire slight alpha noise during HEVC encoding.
+        let frontSeams = [8: [(472, 344)], 18: [(467, 303), (483, 338)], 19: [(462, 296)],
+                          43: [(460, 318)], 54: [(474, 300)], 66: [(466, 270), (490, 331)],
+                          78: [(462, 324)], 90: [(479, 329), (484, 334), (485, 343)],
+                          91: [(480, 334)], 96: [(458, 262)], 103: [(472, 324)],
+                          113: [(482, 334)], 115: [(480, 334), (483, 338), (487, 351)]]
+        // The previous matte left these entire under-chin patches opaque, not just isolated pixels.
+        let frontPockets: [Int: (x: Range<Int>, y: Range<Int>)] = [
+            12: (478..<487, 306..<322), 38: (468..<475, 277..<314), 60: (478..<488, 266..<281),
+            84: (475..<481, 261..<280), 90: (483..<490, 339..<346), 91: (480..<484, 338..<344),
+            103: (468..<479, 312..<339), 108: (479..<485, 264..<276)
+        ]
+        let skin = [0: [(424, 381), (438, 395), (445, 367)], 12: [(423, 345), (443, 350), (447, 376)],
+                    30: [(459, 304), (445, 311)], 38: [(423, 345), (443, 350)],
+                    60: [(473, 360), (487, 353)], 61: [(473, 360), (487, 353)],
+                    84: [(452, 360), (447, 376), (456, 384)],
+                    96: [(446, 296)], 103: [(447, 376), (456, 384), (465, 394)],
+                    120: [(487, 353), (452, 339)]]
+        let spill = [0: [(180, 215), (20, 431), (545, 689), (471, 876)],
+                     48: [(552, 164), (127, 354), (550, 538)], 120: [(569, 143), (554, 870)]]
+        var frame = 0
+        while let sample = output.copyNextSampleBuffer() {
+            let buffer = try XCTUnwrap(CMSampleBufferGetImageBuffer(sample))
+            CVPixelBufferLockBaseAddress(buffer, .readOnly)
+            defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+            let bytes = try XCTUnwrap(CVPixelBufferGetBaseAddress(buffer)).assumingMemoryBound(to: UInt8.self)
+            let stride = CVPixelBufferGetBytesPerRow(buffer)
+            func alpha(_ x: Int, _ y: Int) -> UInt8 { bytes[y * stride + x * 4 + 3] }
+            for (x, y) in [(0, 0), (719, 0), (0, 969), (719, 969)] + (gaps[frame] ?? []) {
+                XCTAssertEqual(alpha(x, y), 0, "第 \(frame) 帧的 (\(x), \(y)) 应完全透明")
+            }
+            for (x, y) in frontSeams[frame] ?? [] {
+                XCTAssertLessThanOrEqual(alpha(x, y), 2, "第 \(frame) 帧的前发束缝隙 (\(x), \(y)) 应透明")
+            }
+            if let pocket = frontPockets[frame] {
+                let peak = pocket.y.reduce(UInt8(0)) { current, y in
+                    max(current, pocket.x.reduce(UInt8(0)) { max($0, alpha($1, y)) })
+                }
+                XCTAssertLessThanOrEqual(peak, 2, "第 \(frame) 帧下巴与前发束间的整块背景应透明")
+            }
+            let topStripAlpha = (0..<24).reduce(UInt8(0)) { current, y in
+                max(current, (0..<720).reduce(UInt8(0)) { max($0, alpha($1, y)) })
+            }
+            XCTAssertEqual(topStripAlpha, 0, "第 \(frame) 帧的闪烁顶边必须整条透明")
+            let cornerAlpha = (24..<100).reduce(UInt8(0)) { current, y in
+                max(current, (0..<112).reduce(UInt8(0)) { max($0, alpha($1, y)) })
+            }
+            XCTAssertEqual(cornerAlpha, 0, "第 \(frame) 帧左上角不应残留亮点")
+            XCTAssertGreaterThan(alpha(310, 170), 240, "去白底不能移除人物主体")
+            for (x, y) in skin[frame] ?? [] {
+                XCTAssertEqual(alpha(x, y), 255, "第 \(frame) 帧的颈胸肤色不能被误抠")
+            }
+            for (x, y) in spill[frame] ?? [] {
+                let offset = y * stride + x * 4
+                XCTAssertLessThanOrEqual(alpha(x, y), 35, "不能保留原白边的覆盖率")
+                XCTAssertLessThanOrEqual(max(bytes[offset], bytes[offset + 1], bytes[offset + 2]), 40,
+                                         "不能把原白边混入深色桌面")
+            }
+            frame += 1
+        }
+        XCTAssertEqual(reader.status, .completed)
+        XCTAssertEqual(frame, 121)
     }
 
     @MainActor
@@ -536,9 +625,9 @@ final class StrongReminderTests: XCTestCase {
     }
 
     @MainActor
-    func testDesktopPetContextMenuOffersHideAndQuitWithoutPlayingActivatingOrMoving() throws {
+    func testDesktopPetContextMenuRoutesSwitchHideAndQuitWithoutOtherGestures() throws {
         _ = NSApplication.shared
-        var hides = 0, quits = 0, plays = 0, activations = 0, moves = 0
+        var switches = 0, hides = 0, quits = 0, plays = 0, activations = 0, moves = 0
         let view = DynamicThemePlayerView(player: AVPlayer(), onQuit: { quits += 1 })
         let window = NSWindow(contentRect: NSRect(x: 100, y: 100, width: 200, height: 200),
                               styleMask: .borderless, backing: .buffered, defer: false)
@@ -549,11 +638,13 @@ final class StrongReminderTests: XCTestCase {
         view.onActivate = { activations += 1 }
         view.onMove = { _ in moves += 1 }
         view.onHide = { hides += 1 }
+        view.onSwitch = { switches += 1 }
         let originalFrame = window.frame
         let rightClick = try petMouseEvent(window, type: .rightMouseDown)
         let menu = try XCTUnwrap(view.menu(for: rightClick))
         XCTAssertTrue(menu === view.menu, "原生右键事件应返回桌宠菜单")
-        XCTAssertEqual(menu.items.map(\.title), ["隐藏桌宠", "退出"])
+        XCTAssertEqual(menu.items.map(\.title), ["切换桌宠", "隐藏桌宠", "退出"])
+        XCTAssertEqual(switches, 0, "打开菜单不得切换桌宠")
         let quit = try XCTUnwrap(menu.items.last)
         XCTAssertFalse(quit.isSeparatorItem)
         XCTAssertTrue(quit.isEnabled)
@@ -567,13 +658,66 @@ final class StrongReminderTests: XCTestCase {
         XCTAssertEqual(moves, 0)
         XCTAssertEqual(window.frame, originalFrame)
         menu.performActionForItem(at: 0)
+        XCTAssertEqual(switches, 1)
+        XCTAssertEqual(hides, 0)
+        menu.performActionForItem(at: 1)
         XCTAssertEqual(hides, 1)
         XCTAssertEqual(quits, 0, "隐藏桌宠不得退出应用")
-        menu.performActionForItem(at: 1)
+        menu.performActionForItem(at: 2)
         XCTAssertEqual(quits, 1, "选择退出应调用退出应用动作，不仅隐藏桌宠")
         XCTAssertEqual(plays, 0)
         XCTAssertEqual(activations, 0)
         XCTAssertEqual(moves, 0)
+    }
+
+    @MainActor
+    func testDesktopPetSwitchReplacesVideoAndPlaysOnceWithoutMovingWindow() async throws {
+        _ = NSApplication.shared
+        let controller = DynamicThemeWindowController()
+        let parent = NSWindow(contentRect: NSRect(x: 80, y: 80, width: 920, height: 720),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        parent.isReleasedWhenClosed = false
+        defer { controller.close(); parent.close() }
+        controller.attach(to: parent)
+        let window = try XCTUnwrap(controller.themeWindow)
+        let player = try XCTUnwrap(controller.player)
+        let view = try XCTUnwrap(window.contentView as? DynamicThemePlayerView)
+        let menu = try XCTUnwrap(view.menu(for: petMouseEvent(window, type: .rightMouseDown)))
+        let index = menu.indexOfItem(withTitle: "切换桌宠")
+        XCTAssertGreaterThanOrEqual(index, 0)
+        let originalFrame = window.frame
+        let originalItem = try XCTUnwrap(player.currentItem)
+        XCTAssertEqual((originalItem.asset as? AVURLAsset)?.url, try XCTUnwrap(DynamicThemeAsset.original.url))
+
+        controller.playAnimationOnce() // Switch while a seek on the original clip is still pending.
+        menu.performActionForItem(at: index)
+        let alternateItem = try XCTUnwrap(player.currentItem)
+        XCTAssertEqual((alternateItem.asset as? AVURLAsset)?.url, try XCTUnwrap(DynamicThemeAsset.alternate.url))
+        XCTAssertTrue(controller.isPlayingAnimation)
+        XCTAssertEqual(window.frame, originalFrame)
+        XCTAssertTrue(controller.themeWindow === window)
+        XCTAssertTrue(controller.player === player)
+        NotificationCenter.default.post(name: .AVPlayerItemDidPlayToEndTime, object: originalItem)
+        for _ in 0..<30 {
+            if CMTimeGetSeconds(player.currentTime()) > 0.1 { break }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        XCTAssertGreaterThan(CMTimeGetSeconds(player.currentTime()), 0.1)
+        XCTAssertTrue(controller.isPlayingAnimation, "旧视频的回调不能中断新动画")
+        for _ in 0..<80 {
+            if !controller.isPlayingAnimation { break }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        XCTAssertFalse(controller.isPlayingAnimation)
+        XCTAssertEqual(player.rate, 0)
+        XCTAssertEqual(CMTimeGetSeconds(player.currentTime()), 121.0 / 24, accuracy: 0.05)
+        XCTAssertTrue(player.currentItem === alternateItem)
+        XCTAssertTrue(window.isVisible)
+
+        menu.performActionForItem(at: index)
+        XCTAssertEqual((player.currentItem?.asset as? AVURLAsset)?.url, try XCTUnwrap(DynamicThemeAsset.original.url))
+        XCTAssertTrue(controller.isPlayingAnimation)
+        XCTAssertEqual(window.frame, originalFrame)
     }
 
     @MainActor
@@ -808,7 +952,9 @@ final class StrongReminderTests: XCTestCase {
         let frame = pet.frame
         let player = try XCTUnwrap(controller.player)
         XCTAssertEqual(controller.toggleTitle, "收起桌宠")
-        menu.performActionForItem(at: 0)
+        let hideIndex = menu.indexOfItem(withTitle: "隐藏桌宠")
+        XCTAssertGreaterThanOrEqual(hideIndex, 0)
+        menu.performActionForItem(at: hideIndex)
         XCTAssertFalse(controller.isPetEnabled)
         XCTAssertFalse(pet.isVisible)
         XCTAssertEqual(player.rate, 0)
@@ -830,7 +976,7 @@ final class StrongReminderTests: XCTestCase {
 
     @MainActor
     func testDynamicThemeHandlesMissingAssetWithoutCreatingBlankSidebar() {
-        let controller = DynamicThemeWindowController(assetURL: nil)
+        let controller = DynamicThemeWindowController(assetURLs: [])
         let parent = NSWindow(contentRect: .zero, styleMask: [], backing: .buffered, defer: false)
         parent.isReleasedWhenClosed = false
         defer { controller.close(); parent.close() }
