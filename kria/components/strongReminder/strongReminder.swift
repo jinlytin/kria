@@ -3,38 +3,34 @@ import SwiftUI
 
 struct StrongReminderFeatureView: View {
     @ObservedObject private var launcher = StrongReminderWindowLauncher.shared
+    @ObservedObject private var store = StrongReminderStore.shared
     @State private var workbenchReference = StrongReminderWorkbenchReference()
     @State private var windowReady = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack(spacing: 12) {
-                StrongReminderIcon()
-                    .frame(width: WorkbenchIconMetrics.size, height: WorkbenchIconMetrics.size)
-                    .accessibilityLabel("强力提醒")
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("强力提醒").font(.system(size: 22, weight: .semibold))
-                    Text("事项编辑 · 定时提醒 · 重复计划")
-                        .font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
+        WorkbenchToolCard(title: "强力提醒", summary: reminderSummary,
+                          subtitle: "事项编辑 · 定时提醒 · 重复计划") {
+            StrongReminderIcon()
+        } details: {
+            EmptyView()
+        } action: {
+            Button(launcher.buttonTitle(attachedTo: workbenchReference.window)) {
+                if let workbenchWindow = workbenchReference.window {
+                    launcher.toggleWindow(attachedTo: workbenchWindow)
                 }
-                Spacer()
-                Button(launcher.buttonTitle(attachedTo: workbenchReference.window)) {
-                    if let workbenchWindow = workbenchReference.window {
-                        launcher.toggleWindow(attachedTo: workbenchWindow)
-                    }
-                }
-                .modifier(WorkbenchActionStyle(tone: .strongReminder))
-                .disabled(!windowReady)
             }
-            Text("提醒默认开启，收起界面不影响到期提醒，直到完成或稍后处理。")
-                .font(.system(size: 13)).foregroundStyle(.secondary)
+            .modifier(WorkbenchActionStyle(tone: .strongReminder))
+            .disabled(!windowReady)
         }
-        .padding(20).frame(maxWidth: .infinity, alignment: .leading)
-        .modifier(WorkbenchCardStyle())
         .background(StrongReminderWindowReader {
             workbenchReference.window = $0
             windowReady = $0 != nil
         })
+    }
+
+    private var reminderSummary: String {
+        if store.persistenceError != nil { return "提醒数据无法读取，请打开提醒面板查看详情。" }
+        return "待处理 \(store.pendingCount) 项 · 收起面板不影响到期提醒。"
     }
 }
 

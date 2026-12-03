@@ -1,11 +1,10 @@
 import SwiftUI
 
 struct RandomClockFeatureView: View {
-    @StateObject private var randomClockViewModel = RandomClockViewModel()
-
-    init() {}
+    @ObservedObject private var randomClockViewModel = RandomClockViewModel.shared
+    let showsDetailsOnRight: Bool
 
     var body: some View {
-        RandomClockCardView(randomClockViewModel: randomClockViewModel)
+        RandomClockCardView(randomClockViewModel: randomClockViewModel, showsDetailsOnRight: showsDetailsOnRight)
     }
 }

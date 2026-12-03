@@ -320,6 +320,65 @@ final class StrongReminderTests: XCTestCase {
     }
 
     @MainActor
+    func testDesktopPetRoutesTransparentPixelsToTheWindowBehindIt() async throws {
+        _ = NSApplication.shared
+        let screen = try XCTUnwrap(NSScreen.main).visibleFrame
+        let backdrop = NSWindow(contentRect: screen.insetBy(dx: 40, dy: 40),
+                                styleMask: .borderless, backing: .buffered, defer: false)
+        backdrop.isReleasedWhenClosed = false
+        backdrop.backgroundColor = .white
+        defer { backdrop.close() }
+        backdrop.orderFrontRegardless()
+
+        for skin in DynamicThemeAsset.allCases {
+            let url = try XCTUnwrap(skin.url)
+            let controller = DynamicThemeWindowController(assetURLs: [url])
+            defer { controller.close() }
+            controller.attach(to: backdrop)
+            let window = try XCTUnwrap(controller.themeWindow)
+            let view = try XCTUnwrap(window.contentView as? DynamicThemePlayerView)
+            window.setFrame(NSRect(x: screen.midX - 120, y: screen.midY - 190, width: 240, height: 380), display: true)
+            for _ in 0..<60 {
+                if view.isReadyForDisplay, !view.videoRect.isEmpty { break }
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            XCTAssertTrue(view.isReadyForDisplay, skin.rawValue)
+            let video = view.videoRect
+            XCTAssertFalse(video.isEmpty)
+            func hit(at point: NSPoint) -> Int {
+                NSWindow.windowNumber(at: window.convertPoint(toScreen: point), belowWindowWithWindowNumber: 0)
+            }
+            let background = NSPoint(x: video.minX + video.width * 0.04, y: video.maxY - video.height * 0.04)
+            let character = NSPoint(x: video.midX, y: video.maxY - video.height * 0.43)
+            XCTAssertEqual(hit(at: NSPoint(x: 2, y: view.bounds.midY)), backdrop.windowNumber,
+                           "\(skin.rawValue)：视频外留白也应穿透")
+            XCTAssertEqual(hit(at: background), backdrop.windowNumber, "\(skin.rawValue)：视频背景不应遮挡下方窗口")
+            XCTAssertEqual(hit(at: character), window.windowNumber, "\(skin.rawValue)：人物主体应可交互")
+            // Ordering changes are committed asynchronously by WindowServer.
+            controller.setPetEnabled(false)
+            for _ in 0..<30 {
+                if hit(at: character) == backdrop.windowNumber { break }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertEqual(hit(at: character), backdrop.windowNumber, "隐藏桌宠后不应再命中人物")
+            controller.setPetEnabled(true)
+            for _ in 0..<30 {
+                if hit(at: character) == window.windowNumber { break }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertEqual(hit(at: character), window.windowNumber, "恢复桌宠后应重新启用人物命中")
+
+            for _ in 0..<70 {
+                if !controller.isPlayingAnimation { break }
+                try await Task.sleep(for: .milliseconds(100))
+            }
+            XCTAssertFalse(controller.isPlayingAnimation, "动画应播放一次并停在片尾")
+            XCTAssertEqual(hit(at: background), backdrop.windowNumber, "停帧后的透明区域仍应穿透")
+            XCTAssertEqual(hit(at: character), window.windowNumber, "停帧后仍应能点击人物重新播放")
+        }
+    }
+
+    @MainActor
     func testDesktopPetUsesHalfAreaIndependentWindowWithoutTrackingWorkbench() throws {
         _ = NSApplication.shared
         let controller = DynamicThemeWindowController()
@@ -350,8 +409,6 @@ final class StrongReminderTests: XCTestCase {
         XCTAssertTrue(try XCTUnwrap(controller.player).isMuted)
         let view = try XCTUnwrap(theme.contentView as? DynamicThemePlayerView)
         XCTAssertFalse(view.isOpaque)
-        XCTAssertFalse(view.playerLayer.isOpaque)
-        XCTAssertEqual(view.playerLayer.videoGravity, .resizeAspect)
         XCTAssertEqual(view.accessibilityRole(), .button)
         XCTAssertEqual(view.accessibilityLabel(), "桌宠")
         XCTAssertTrue(view.acceptsFirstMouse(for: nil))
@@ -475,12 +532,12 @@ final class StrongReminderTests: XCTestCase {
         XCTAssertTrue(window.isVisible)
         XCTAssertFalse(StrongReminderWindowLauncher.shared.isShowing(attachedTo: parent))
         let view = try XCTUnwrap(window.contentView as? DynamicThemePlayerView)
-        let player = try XCTUnwrap(view.playerLayer.player)
+        let player = try XCTUnwrap(controller.player)
         for _ in 0..<40 {
-            if view.playerLayer.isReadyForDisplay { break }
+            if view.isReadyForDisplay { break }
             try await Task.sleep(for: .milliseconds(100))
         }
-        XCTAssertTrue(view.playerLayer.isReadyForDisplay, "透明视频必须真实解码出画面")
+        XCTAssertTrue(view.isReadyForDisplay, "透明视频必须真实解码出画面")
         XCTAssertEqual(player.rate, 1)
         let firstItem = player.currentItem
         try await Task.sleep(for: .seconds(6))
@@ -546,7 +603,7 @@ final class StrongReminderTests: XCTestCase {
         parent.close()
         XCTAssertTrue(window.isVisible)
         XCTAssertEqual(player.rate, 1, "红叉关闭主面板不打断桌宠动画")
-        XCTAssertTrue(view.playerLayer.player === player)
+        XCTAssertTrue(controller.player === player)
     }
 
     @MainActor
@@ -643,7 +700,7 @@ final class StrongReminderTests: XCTestCase {
         let rightClick = try petMouseEvent(window, type: .rightMouseDown)
         let menu = try XCTUnwrap(view.menu(for: rightClick))
         XCTAssertTrue(menu === view.menu, "原生右键事件应返回桌宠菜单")
-        XCTAssertEqual(menu.items.map(\.title), ["切换桌宠", "隐藏桌宠", "退出"])
+        XCTAssertEqual(menu.items.map(\.title), ["切换桌宠", "隐藏桌宠", "退出 Kria 工作台"])
         XCTAssertEqual(switches, 0, "打开菜单不得切换桌宠")
         let quit = try XCTUnwrap(menu.items.last)
         XCTAssertFalse(quit.isSeparatorItem)
@@ -951,14 +1008,14 @@ final class StrongReminderTests: XCTestCase {
         let menu = try XCTUnwrap(view.menu(for: petMouseEvent(pet, type: .rightMouseDown)))
         let frame = pet.frame
         let player = try XCTUnwrap(controller.player)
-        XCTAssertEqual(controller.toggleTitle, "收起桌宠")
+        XCTAssertEqual(controller.toggleTitle, "隐藏桌宠")
         let hideIndex = menu.indexOfItem(withTitle: "隐藏桌宠")
         XCTAssertGreaterThanOrEqual(hideIndex, 0)
         menu.performActionForItem(at: hideIndex)
         XCTAssertFalse(controller.isPetEnabled)
         XCTAssertFalse(pet.isVisible)
         XCTAssertEqual(player.rate, 0)
-        XCTAssertEqual(controller.toggleTitle, "开启桌宠")
+        XCTAssertEqual(controller.toggleTitle, "显示桌宠")
         first.close()
         reopened.orderFront(nil)
         controller.attach(to: reopened)
@@ -968,10 +1025,10 @@ final class StrongReminderTests: XCTestCase {
         XCTAssertTrue(controller.themeWindow === pet)
         XCTAssertTrue(controller.player === player)
         XCTAssertEqual(pet.frame, frame)
-        XCTAssertEqual(controller.toggleTitle, "收起桌宠")
+        XCTAssertEqual(controller.toggleTitle, "隐藏桌宠")
         controller.setPetEnabled(false)
         XCTAssertFalse(pet.isVisible)
-        XCTAssertEqual(controller.toggleTitle, "开启桌宠")
+        XCTAssertEqual(controller.toggleTitle, "显示桌宠")
     }
 
     @MainActor
@@ -989,6 +1046,10 @@ final class StrongReminderTests: XCTestCase {
         let tileWidth = WorkbenchPaletteLayout.tileWidth
         let pitch = tileWidth + WorkbenchPaletteLayout.menuGap
         let slots = WorkbenchPaletteLayout.Slot.allCases
+        let miniatureWidth = WorkbenchPaletteLayout.miniatureTileWidth
+        let miniature = WorkbenchPaletteLayout.size(tileWidth: miniatureWidth, gap: WorkbenchPaletteLayout.miniatureGap)
+        XCTAssertGreaterThan(miniatureWidth, 8)
+        XCTAssertLessThanOrEqual(max(miniature.width, miniature.height), WorkbenchPaletteLayout.triggerSize)
         XCTAssertEqual(slots.count, 7)
         XCTAssertEqual(WorkbenchPaletteLayout.Slot.center.offset(pitch: pitch), .zero)
         XCTAssertEqual(WorkbenchPaletteLayout.Slot.desktopPet.offset(pitch: pitch), CGSize(width: pitch, height: 0))
@@ -1022,7 +1083,8 @@ final class StrongReminderTests: XCTestCase {
             let firstCardTop = header.maxY + WorkbenchPaletteLayout.sectionSpacing
             XCTAssertGreaterThanOrEqual(menu.minY + 0.001, WorkbenchPaletteLayout.menuClearance)
             XCTAssertGreaterThanOrEqual(firstCardTop - menu.maxY + 0.001, WorkbenchPaletteLayout.menuClearance)
-            XCTAssertEqual(menu.midY, anchor.midY, accuracy: 0.001)
+            XCTAssertGreaterThan(WorkbenchPaletteLayout.verticalLift, 0)
+            XCTAssertEqual(menu.midY, anchor.midY - WorkbenchPaletteLayout.verticalLift, accuracy: 0.001)
             XCTAssertEqual(menu.midX, anchor.midX, accuracy: 0.001)
             XCTAssertEqual(menu.maxX, header.maxX, accuracy: 0.001)
             let center = WorkbenchPaletteLayout.position(of: .center, isExpanded: false)
@@ -1042,6 +1104,11 @@ final class StrongReminderTests: XCTestCase {
         XCTAssertEqual(Array(WorkbenchTheme.allCases.dropFirst()), slotThemes)
         XCTAssertEqual(Set(slotThemes).count, 7)
         XCTAssertEqual(WorkbenchPaletteLayout.Slot.themePicker.theme, .creamYellow)
+        let manual = WorkbenchPaletteLayout.Slot.manual
+        XCTAssertEqual(manual.theme, .mintGreen)
+        let manualOffset = manual.offset(pitch: WorkbenchPaletteLayout.tileWidth + WorkbenchPaletteLayout.menuGap)
+        XCTAssertGreaterThan(manualOffset.width, 0)
+        XCTAssertLessThan(manualOffset.height, 0)
 
         for width: CGFloat in [872, 1200] {
             let inset = WorkbenchPaletteLayout.contentInset
@@ -1054,6 +1121,31 @@ final class StrongReminderTests: XCTestCase {
             XCTAssertEqual(menu.minX - row.maxX, WorkbenchPaletteLayout.themeRowGap, accuracy: 0.001)
             XCTAssertTrue(header.contains(row))
         }
+    }
+
+    @MainActor
+    func testWorkbenchManualSearchCoversToolsAndMatchesChapterContent() {
+        let chapters = WorkbenchManualChapter.matching(" \n ")
+        XCTAssertEqual(chapters.map(\.id), [.start, .batch, .customs, .randomClock, .strongReminder, .appearance, .troubleshooting])
+        XCTAssertTrue(chapters.allSatisfy { !$0.sections.isEmpty })
+        XCTAssertEqual(WorkbenchManualChapter.matching("  pretty  原始不存在的词 ").count, 0)
+        XCTAssertEqual(WorkbenchManualChapter.matching("  PRETTY  响应 ").map(\.id), [.batch])
+        XCTAssertEqual(WorkbenchManualChapter.matching("iPhone 完全信任").map(\.id), [.customs])
+        XCTAssertEqual(WorkbenchManualChapter.matching("持续响铃").map(\.id), [.strongReminder])
+    }
+
+    @MainActor
+    func testWorkbenchManualReopensTheSameNativeWindow() throws {
+        let window = try XCTUnwrap(WorkbenchManualWindow.show())
+        defer { window.close() }
+        XCTAssertEqual(window.title, "Kria 操作手册")
+        XCTAssertTrue(window.isVisible)
+        XCTAssertTrue(window.styleMask.contains(.resizable))
+        XCTAssertTrue(WorkbenchManualWindow.show() === window)
+        window.close()
+        XCTAssertFalse(window.isVisible)
+        XCTAssertTrue(WorkbenchManualWindow.show() === window)
+        XCTAssertTrue(window.isVisible)
     }
 
     @MainActor
@@ -1207,6 +1299,18 @@ final class StrongReminderTests: XCTestCase {
         XCTAssertGreaterThan(nearEdge, 0.02)
         XCTAssertLessThan(nearEdge, 0.40)
         XCTAssertLessThan(fartherOut, nearEdge)
+    }
+
+    @MainActor
+    func testRandomClockCardStaysCompactInBothWorkbenchWidths() throws {
+        let model = RandomClockViewModel()
+        let reference = try renderIcon(BatchAccessFeatureView().frame(width: 872))
+        for (width, showsDetailsOnRight) in [(872.0, false), (1200.0, true)] {
+            let card = RandomClockCardView(randomClockViewModel: model, showsDetailsOnRight: showsDetailsOnRight)
+            let bitmap = try renderIcon(card.frame(width: width))
+            XCTAssertEqual(bitmap.pixelsWide, Int(width * 2))
+            XCTAssertEqual(Double(bitmap.pixelsHigh), Double(reference.pixelsHigh), accuracy: 12)
+        }
     }
 
     @MainActor
@@ -1591,12 +1695,12 @@ final class StrongReminderTests: XCTestCase {
         defer { observation.cancel() }
         store.start()
         XCTAssertNil(launcher.editorWindow, "默认启用提醒不应自动打开编辑界面")
-        XCTAssertEqual(launcher.buttonTitle(attachedTo: nil), "使用")
-        XCTAssertEqual(launcher.buttonTitle(attachedTo: parent), "使用")
+        XCTAssertEqual(launcher.buttonTitle(attachedTo: nil), "查看提醒")
+        XCTAssertEqual(launcher.buttonTitle(attachedTo: parent), "查看提醒")
         launcher.toggleWindow(attachedTo: parent)
         let editor = try XCTUnwrap(launcher.editorWindow)
         XCTAssertTrue(editor.isVisible)
-        XCTAssertEqual(launcher.buttonTitle(attachedTo: parent), "收起")
+        XCTAssertEqual(launcher.buttonTitle(attachedTo: parent), "收起提醒")
         let id = store.add()
         launcher.detailsSession.select(try XCTUnwrap(store.item(id: id)))
         launcher.detailsSession.draft.title = "收起前保存详情"
@@ -1606,18 +1710,18 @@ final class StrongReminderTests: XCTestCase {
         XCTAssertFalse(editor.isVisible)
         XCTAssertNil(launcher.detailsSession.selectedID)
         XCTAssertEqual(store.item(id: id)?.title, "收起前保存详情")
-        XCTAssertEqual(launcher.buttonTitle(attachedTo: parent), "使用")
+        XCTAssertEqual(launcher.buttonTitle(attachedTo: parent), "查看提醒")
         XCTAssertGreaterThan(stateChanges, changesBeforeCollapse, "外层入口应收到窗口关闭的状态更新")
         XCTAssertTrue(parent.hasShadow)
         XCTAssertTrue(store.isRunning)
 
         launcher.toggleWindow(attachedTo: parent)
-        XCTAssertEqual(launcher.buttonTitle(attachedTo: parent), "收起")
+        XCTAssertEqual(launcher.buttonTitle(attachedTo: parent), "收起提醒")
         try XCTUnwrap(launcher.editorWindow).performClose(nil)
-        XCTAssertEqual(launcher.buttonTitle(attachedTo: parent), "使用", "窗口自身关闭也应恢复使用按钮")
+        XCTAssertEqual(launcher.buttonTitle(attachedTo: parent), "查看提醒", "窗口自身关闭也应恢复使用按钮")
         launcher.toggleWindow(attachedTo: parent)
         parent.close()
-        XCTAssertEqual(launcher.buttonTitle(attachedTo: parent), "使用")
+        XCTAssertEqual(launcher.buttonTitle(attachedTo: parent), "查看提醒")
         XCTAssertNil(launcher.editorWindow)
         XCTAssertTrue(store.isRunning, "工作台关闭后提醒仍应运行")
     }
@@ -1642,17 +1746,17 @@ final class StrongReminderTests: XCTestCase {
         }
         launcher.toggleWindow(attachedTo: first)
         let editor = try XCTUnwrap(launcher.editorWindow)
-        XCTAssertEqual(launcher.buttonTitle(attachedTo: first), "收起")
-        XCTAssertEqual(launcher.buttonTitle(attachedTo: second), "使用")
+        XCTAssertEqual(launcher.buttonTitle(attachedTo: first), "收起提醒")
+        XCTAssertEqual(launcher.buttonTitle(attachedTo: second), "查看提醒")
         launcher.toggleWindow(attachedTo: second)
         XCTAssertTrue(launcher.editorWindow === editor)
         XCTAssertTrue(editor.parent === second)
-        XCTAssertEqual(launcher.buttonTitle(attachedTo: first), "使用")
-        XCTAssertEqual(launcher.buttonTitle(attachedTo: second), "收起")
+        XCTAssertEqual(launcher.buttonTitle(attachedTo: first), "查看提醒")
+        XCTAssertEqual(launcher.buttonTitle(attachedTo: second), "收起提醒")
         first.close()
         XCTAssertTrue(launcher.editorWindow === editor, "原工作台关闭不能关闭已转移的编辑窗口")
         launcher.toggleWindow(attachedTo: second)
-        XCTAssertEqual(launcher.buttonTitle(attachedTo: second), "使用")
+        XCTAssertEqual(launcher.buttonTitle(attachedTo: second), "查看提醒")
         XCTAssertNil(launcher.editorWindow)
         XCTAssertTrue(store.isRunning)
     }
@@ -1681,12 +1785,40 @@ final class StrongReminderTests: XCTestCase {
         XCTAssertTrue(store.isRunning)
     }
 
-    func testDetailsLayoutKeepsBothEditingPanesVisibleWithoutOverlapOnNarrowScreens() {
+    func testWorkBenchUsesInlineDetailsWhenAllPanesWouldNotFit() {
+        let parent = NSRect(x: 50, y: 50, width: 920, height: 720)
+        func inline(width: CGFloat, fullscreen: Bool = false) -> Bool {
+            StrongReminderDetailsLayout.usesInlineDetails(parent: parent,
+                in: NSRect(x: 0, y: 0, width: width, height: 900), editorWidth: 440, isFullScreen: fullscreen)
+        }
+        XCTAssertTrue(inline(width: 1366))
+        XCTAssertTrue(inline(width: 1709))
+        XCTAssertFalse(inline(width: 1710))
+        XCTAssertTrue(inline(width: 1920, fullscreen: true))
+    }
+
+    func testRandomClockAcceptsOnlyOrderedWholeMinuteIntervals() throws {
+        let interval = try XCTUnwrap(RandomClockInterval(minimum: " 15 ", maximum: "120"))
+        XCTAssertEqual(interval.minimum, 15)
+        XCTAssertEqual(interval.maximum, 120)
+        XCTAssertNotNil(RandomClockInterval(minimum: "1", maximum: "1"))
+        XCTAssertNil(RandomClockInterval(minimum: "10", maximum: "5"))
+        XCTAssertNil(RandomClockInterval(minimum: "0", maximum: "1"))
+        XCTAssertNil(RandomClockInterval(minimum: "1", maximum: "121"))
+        XCTAssertNil(RandomClockInterval(minimum: "2.5", maximum: "5"))
+        XCTAssertNil(RandomClockInterval(minimum: "", maximum: "5"))
+    }
+
+    func testDetailsLayoutKeepsAllPanesVisibleOrLeavesWorkbenchInPlace() {
         for screenWidth: CGFloat in [1024, 1366, 1512, 1920] {
             let screen = NSRect(x: -1512, y: 0, width: screenWidth, height: 945)
             let parent = NSRect(x: -1300, y: 50, width: 920, height: 720)
             let editorWidth = min(440, max(360, screenWidth - 920))
             let fitted = StrongReminderDetailsLayout.fittedParent(parent, in: screen, editorWidth: editorWidth)
+            if StrongReminderDetailsLayout.usesInlineDetails(parent: parent, in: screen, editorWidth: editorWidth, isFullScreen: false) {
+                XCTAssertEqual(fitted, parent, "不能并排时由同栏详情接管，不移动工作台")
+                continue
+            }
             let editor = StrongReminderDockLayout.childFrame(beside: fitted, width: editorWidth)
             let details = StrongReminderDetailsLayout.detailsFrame(beside: editor)
             XCTAssertEqual(details.minX, editor.maxX, "详情面板必须直接贴合列表，尖头不得占用额外间距")
@@ -1867,8 +1999,13 @@ final class StrongReminderTests: XCTestCase {
         editor.contentView?.layoutSubtreeIfNeeded()
         XCTAssertEqual(editor.frame.height, parent.frame.height)
         XCTAssertEqual(editor.frame.minY, parent.frame.minY)
-        XCTAssertEqual(editor.frame.width, initialWidth + StrongReminderDetailsLayout.width)
-        XCTAssertEqual(editor.frame.minX, parent.frame.maxX)
+        if launcher.detailsSession.usesInlineDetails {
+            XCTAssertEqual(editor.frame.width, initialWidth)
+            XCTAssertEqual(parent.frame.minX, previousParentX, "小屏打开详情不应移动工作台")
+        } else {
+            XCTAssertEqual(editor.frame.width, initialWidth + StrongReminderDetailsLayout.width)
+            XCTAssertEqual(editor.frame.minX, parent.frame.maxX)
+        }
         parent.makeKeyAndOrderFront(nil)
         try await Task.sleep(for: .milliseconds(100))
         XCTAssertEqual(launcher.detailsSession.selectedID, id, "失去焦点不应关闭详情")
@@ -1929,6 +2066,37 @@ final class StrongReminderTests: XCTestCase {
                 XCTAssertEqual(left.alphaComponent, 1, accuracy: 0.005)
                 XCTAssertLessThan(colorDistance(left, right), 0.01)
                 XCTAssertLessThan(abs(left.blueComponent - left.redComponent), 0.08)
+            }
+        }
+    }
+
+    @MainActor
+    func testReminderEditorAndDetailsUseTheSavedWorkbenchTheme() throws {
+        let (store, defaults, suite) = try makeStore(alertCoordinator: AlertSpy())
+        defer { store.stop(); defaults.removePersistentDomain(forName: suite) }
+        let item = try XCTUnwrap(store.item(id: store.add()))
+        let session = StrongReminderDetailsSession(store: store)
+        session.select(item)
+        let content = StrongReminderEditorView(store: store, detailsSession: session)
+            .frame(height: 660)
+            .defaultAppStorage(defaults)
+
+        for appearance in [ColorScheme.light, .dark] {
+            for inline in [false, true] {
+                session.usesInlineDetails = inline
+                let width = session.editorWidth + (inline ? 0 : StrongReminderDetailsLayout.width)
+                let editor = content.frame(width: width).environment(\.colorScheme, appearance)
+                defaults.set(WorkbenchTheme.none.rawValue, forKey: WorkbenchTheme.storageKey)
+                let neutral = try renderIcon(editor)
+                defaults.set(WorkbenchTheme.cherryPink.rawValue, forKey: WorkbenchTheme.storageKey)
+                let themed = try renderIcon(editor)
+                let sampleColumns = inline ? [themed.pixelsWide - 12] : [12, themed.pixelsWide - 12]
+                for x in sampleColumns {
+                    let y = themed.pixelsHigh / 2
+                    let defaultColor = try XCTUnwrap(neutral.colorAt(x: x, y: y)?.usingColorSpace(.sRGB))
+                    let themedColor = try XCTUnwrap(themed.colorAt(x: x, y: y)?.usingColorSpace(.sRGB))
+                    XCTAssertGreaterThan(colorDistance(defaultColor, themedColor), 0.015)
+                }
             }
         }
     }

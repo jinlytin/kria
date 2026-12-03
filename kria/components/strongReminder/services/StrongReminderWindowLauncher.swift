@@ -29,6 +29,7 @@ final class StrongReminderDetailsSession: ObservableObject {
     @Published private(set) var entry: StrongReminderScheduleEntry?
     @Published var draft = StrongReminderItem()
     @Published var editorWidth: CGFloat = 440
+    @Published var usesInlineDetails = false
     private var original: StrongReminderItem?
     private let store: StrongReminderStore
 
@@ -93,14 +94,21 @@ nonisolated enum StrongReminderDetailsLayout {
     static let pointerWidth: CGFloat = 10
     static let pointerHeight: CGFloat = 18
 
+    static func usesInlineDetails(parent: NSRect, in screen: NSRect, editorWidth: CGFloat,
+                                  isFullScreen: Bool) -> Bool {
+        isFullScreen || parent.width + editorWidth + width > screen.width
+    }
+
     static func detailsFrame(beside editor: NSRect) -> NSRect {
         NSRect(x: editor.maxX, y: editor.minY, width: width, height: editor.height)
     }
 
     static func fittedParent(_ parent: NSRect, in screen: NSRect, editorWidth: CGFloat) -> NSRect {
         var frame = parent
-        // Preserve the workbench size. On narrow screens, keep both editing panes fully visible
-        // by moving the group left rather than overlapping or shrinking either editing pane.
+        // Use inline details instead of moving the workbench past the visible screen.
+        guard !usesInlineDetails(parent: parent, in: screen, editorWidth: editorWidth, isFullScreen: false) else {
+            return frame
+        }
         frame.origin.x = min(max(parent.minX, screen.minX), screen.maxX - parent.width - editorWidth - width)
         return frame
     }
@@ -140,7 +148,7 @@ final class StrongReminderWindowLauncher: NSObject, NSWindowDelegate, Observable
     let detailsSession: StrongReminderDetailsSession
     private var editorWidth: CGFloat = 440
     private var syncing = false
-    private var frameBeforeDetails: NSRect?
+    private var splitPosition: (originalX: CGFloat, fittedX: CGFloat)?
 
     init(store: StrongReminderStore? = nil) {
         let store = store ?? .shared
@@ -154,8 +162,8 @@ final class StrongReminderWindowLauncher: NSObject, NSWindowDelegate, Observable
     }
 
     func buttonTitle(attachedTo parent: NSWindow?) -> String {
-        guard let parent else { return "使用" }
-        return isShowing(attachedTo: parent) ? "收起" : "使用"
+        guard let parent else { return "查看提醒" }
+        return isShowing(attachedTo: parent) ? "收起提醒" : "查看提醒"
     }
 
     func toggleWindow(attachedTo parent: NSWindow) {
@@ -196,13 +204,7 @@ final class StrongReminderWindowLauncher: NSObject, NSWindowDelegate, Observable
             // Reattaching an existing editor also changes each workbench's button state.
             objectWillChange.send()
             syncing = true
-            if let previous = frameBeforeDetails, let oldParent = workbenchWindow,
-               !oldParent.styleMask.contains(.fullScreen) {
-                var restored = oldParent.frame
-                restored.origin.x = previous.minX
-                oldParent.setFrame(restored, display: true)
-            }
-            frameBeforeDetails = nil
+            restorePositionAfterDetails()
             syncing = false
         }
         detach()
@@ -252,43 +254,55 @@ final class StrongReminderWindowLauncher: NSObject, NSWindowDelegate, Observable
         guard !syncing, let workbenchWindow, let editorWindow else { return }
         syncing = true
         defer { syncing = false }
-        if detailsSession.selectedID != nil && frameBeforeDetails == nil {
-            frameBeforeDetails = workbenchWindow.frame
-        } else if detailsSession.selectedID == nil, let previous = frameBeforeDetails {
-            frameBeforeDetails = nil
-            if !workbenchWindow.styleMask.contains(.fullScreen) {
-                var restored = workbenchWindow.frame
-                restored.origin.x = previous.minX
-                workbenchWindow.setFrame(restored, display: true)
-            }
+        let isFullScreen = workbenchWindow.styleMask.contains(.fullScreen)
+        let visibleFrame = workbenchWindow.screen?.visibleFrame ?? NSScreen.main?.visibleFrame
+        if let visibleFrame {
+            editorWidth = min(440, max(360, visibleFrame.width - 920), visibleFrame.width)
         }
+        if detailsSession.editorWidth != editorWidth { detailsSession.editorWidth = editorWidth }
+        let inline = visibleFrame.map {
+            StrongReminderDetailsLayout.usesInlineDetails(parent: workbenchWindow.frame, in: $0,
+                                                          editorWidth: editorWidth, isFullScreen: isFullScreen)
+        } ?? true
+        if detailsSession.usesInlineDetails != inline { detailsSession.usesInlineDetails = inline }
+        let showsSplitDetails = detailsSession.selectedID != nil && !inline
+        if !showsSplitDetails { restorePositionAfterDetails() }
         var frame = StrongReminderDockLayout.childFrame(beside: workbenchWindow.frame, width: editorWidth)
-        if let visibleFrame = workbenchWindow.screen?.visibleFrame {
-            editorWidth = min(440, max(360, visibleFrame.width - 920))
-            detailsSession.editorWidth = editorWidth
-            if detailsSession.selectedID != nil {
-                let fitted = StrongReminderDetailsLayout.fittedParent(workbenchWindow.frame, in: visibleFrame,
-                                                                     editorWidth: editorWidth)
-                if fitted != workbenchWindow.frame && !workbenchWindow.styleMask.contains(.fullScreen) {
-                    workbenchWindow.setFrame(fitted, display: true)
+        if let visibleFrame {
+            if showsSplitDetails {
+                let current = workbenchWindow.frame
+                let fitted = StrongReminderDetailsLayout.fittedParent(current, in: visibleFrame, editorWidth: editorWidth)
+                if let position = splitPosition, abs(current.minX - position.fittedX) > 1 {
+                    // Preserve an explicit move instead of snapping back to the original position.
+                    splitPosition = (current.minX, fitted.minX)
+                } else {
+                    splitPosition = (splitPosition?.originalX ?? current.minX, fitted.minX)
                 }
+                if fitted != current { workbenchWindow.setFrame(fitted, display: true) }
                 frame = StrongReminderDockLayout.childFrame(beside: workbenchWindow.frame, width: editorWidth)
-                // In full screen the workbench cannot move; place both editing panes together at the right.
-                frame.origin.x = min(frame.minX, visibleFrame.maxX - editorWidth - StrongReminderDetailsLayout.width)
-            } else if !workbenchWindow.styleMask.contains(.fullScreen) {
-                let fitted = StrongReminderDockLayout.fittedParent(workbenchWindow.frame, in: visibleFrame,
-                                                                  childWidth: editorWidth)
-                if fitted != workbenchWindow.frame { workbenchWindow.setFrame(fitted, display: true) }
-            }
-            if detailsSession.selectedID == nil {
+                frame = frame.union(StrongReminderDetailsLayout.detailsFrame(beside: frame))
+            } else {
+                if detailsSession.selectedID == nil && !isFullScreen {
+                    let fitted = StrongReminderDockLayout.fittedParent(workbenchWindow.frame, in: visibleFrame,
+                                                                      childWidth: editorWidth)
+                    if fitted != workbenchWindow.frame { workbenchWindow.setFrame(fitted, display: true) }
+                }
                 frame = StrongReminderDockLayout.visibleChildFrame(beside: workbenchWindow.frame, in: visibleFrame,
                                                                     width: editorWidth)
             }
         }
-        if detailsSession.selectedID != nil {
-            frame = frame.union(StrongReminderDetailsLayout.detailsFrame(beside: frame))
-        }
         if editorWindow.frame != frame { editorWindow.setFrame(frame, display: true) }
+    }
+
+    private func restorePositionAfterDetails() {
+        let position = splitPosition
+        splitPosition = nil
+        guard let position, let parent = workbenchWindow, let screen = parent.screen,
+              !parent.styleMask.contains(.fullScreen), abs(parent.frame.minX - position.fittedX) <= 1 else { return }
+        let visible = screen.visibleFrame
+        var restored = parent.frame
+        restored.origin.x = max(visible.minX, min(position.originalX, visible.maxX - restored.width))
+        if restored != parent.frame { parent.setFrame(restored, display: true) }
     }
 
     @objc private func parentGeometryChanged(_ notification: Notification) {
@@ -308,13 +322,7 @@ final class StrongReminderWindowLauncher: NSObject, NSWindowDelegate, Observable
         syncing = true
         defer { syncing = false }
         detailsSession.close()
-        if let previous = frameBeforeDetails, let workbenchWindow,
-           !workbenchWindow.styleMask.contains(.fullScreen) {
-            var restored = workbenchWindow.frame
-            restored.origin.x = previous.minX
-            workbenchWindow.setFrame(restored, display: true)
-        }
-        frameBeforeDetails = nil
+        restorePositionAfterDetails()
         detach()
         editorWindow?.delegate = nil
         editorWindow = nil

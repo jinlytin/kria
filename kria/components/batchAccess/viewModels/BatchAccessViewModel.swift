@@ -5,6 +5,22 @@ enum BatchResponseTab: String, CaseIterable {
     case body = "Body", headers = "Headers", history = "批量记录"
 }
 
+struct BatchSchedule {
+    static let invalidConfiguration = "频率需为 1–1000 次/秒，时长为 1–3600 秒，单批最多 10000 次"
+    let frequency: Int
+    let duration: Int
+    var count: Int { frequency * duration }
+
+    init?(frequency: String, duration: String) {
+        guard let frequency = Int(frequency.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let duration = Int(duration.trimmingCharacters(in: .whitespacesAndNewlines)),
+              (1...1000).contains(frequency), (1...3600).contains(duration),
+              frequency <= 10_000 / duration else { return nil }
+        self.frequency = frequency
+        self.duration = duration
+    }
+}
+
 struct BatchRequestDocument: Identifiable {
     var id = UUID()
     var name = ""
@@ -16,8 +32,11 @@ struct BatchRequestDocument: Identifiable {
     var responseTab: BatchResponseTab = .body
     var isRunning = false
     var isStopping = false
+    var plannedRequestCount = 0
+    var finishedRequestCount = 0
     var runID: UUID?
-    var status = "等待发送请求"
+    static let idleStatus = "等待发送请求"
+    var status = Self.idleStatus
     var hasError = false
     var requestsPerSecondText = "10"
     var durationText = "3"
@@ -27,6 +46,16 @@ struct BatchRequestDocument: Identifiable {
         if !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return name }
         guard let url = URL(string: request.url), let host = url.host else { return "未命名请求" }
         return host + (url.path.isEmpty || url.path == "/" ? "" : url.path)
+    }
+
+    var batchSchedule: BatchSchedule? {
+        BatchSchedule(frequency: requestsPerSecondText, duration: durationText)
+    }
+
+    var targetAuthority: String? {
+        guard let url = URLComponents(string: request.url), let host = url.host, !host.isEmpty else { return nil }
+        if let port = url.port { return "\(host):\(port)" }
+        return host
     }
 
     var selectedResponse: BatchAccessRecord? {
@@ -204,14 +233,12 @@ final class BatchAccessViewModel: ObservableObject {
         var frequency = 1
         var duration = 1
         if batch {
-            guard let rate = Int(document.requestsPerSecondText), (1...1000).contains(rate),
-                  let seconds = Int(document.durationText), (1...3600).contains(seconds),
-                  rate <= 10_000 / seconds else {
-                showError(id, "频率需为 1–1000 次/秒，时长为 1–3600 秒，单批最多 10000 次")
+            guard let schedule = document.batchSchedule else {
+                showError(id, BatchSchedule.invalidConfiguration)
                 return
             }
-            frequency = rate
-            duration = seconds
+            frequency = schedule.frequency
+            duration = schedule.duration
         }
         let runID = UUID()
         requests[index].records = []
@@ -219,9 +246,11 @@ final class BatchAccessViewModel: ObservableObject {
         if batch { requests[index].responseTab = .history }
         requests[index].isRunning = true
         requests[index].isStopping = false
+        requests[index].plannedRequestCount = frequency * duration
+        requests[index].finishedRequestCount = 0
         requests[index].runID = runID
         requests[index].hasError = false
-        requests[index].status = "计划发送 \(frequency * duration) 次 · 最多 32 个并发"
+        requests[index].status = batch ? "正在批量执行" : "正在发送请求"
         let arguments = document.request.arguments // Snapshot: edits affect only the next run.
         let mode = document.dispatchMode
         executionTasks[id] = Task { [weak self] in
@@ -240,7 +269,9 @@ final class BatchAccessViewModel: ObservableObject {
         guard let index = requests.firstIndex(where: { $0.id == id }), !requests[index].isRunning else { return }
         requests[index].records = []
         requests[index].selectedResponseID = nil
-        requests[index].status = "等待发送请求"
+        requests[index].status = BatchRequestDocument.idleStatus
+        requests[index].plannedRequestCount = 0
+        requests[index].finishedRequestCount = 0
         requests[index].hasError = false
     }
 
@@ -315,6 +346,7 @@ final class BatchAccessViewModel: ObservableObject {
         requests[index].records[recordIndex].duration = response.duration
         requests[index].records[recordIndex].byteCount = response.byteCount
         requests[index].records[recordIndex].isFailure = response.wasCancelled || response.exitCode != 0 || !(200...299).contains(response.httpStatus ?? 0)
+        requests[index].finishedRequestCount += 1
     }
 
     private func showError(_ id: UUID, _ message: String) {

@@ -1,8 +1,23 @@
 import Combine
 import Foundation
 
+struct RandomClockInterval: Equatable {
+    static let limits = 1...120
+    let minimum: Int
+    let maximum: Int
+
+    init?(minimum: String, maximum: String) {
+        guard let min = Int(minimum.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let max = Int(maximum.trimmingCharacters(in: .whitespacesAndNewlines)),
+              Self.limits.contains(min), Self.limits.contains(max), min <= max else { return nil }
+        self.minimum = min
+        self.maximum = max
+    }
+}
+
 @MainActor
 final class RandomClockViewModel: ObservableObject {
+    static let shared = RandomClockViewModel()
     @Published private(set) var isEnabled = false
     @Published private(set) var statusText = "未开启"
     @Published private(set) var minIntervalMinutes = 3
@@ -31,14 +46,9 @@ final class RandomClockViewModel: ObservableObject {
         }
     }
 
-    func setRandomClockMinIntervalMinutes(_ value: Int) {
-        let sanitized = min(max(value, 1), 120)
-        minIntervalMinutes = min(sanitized, maxIntervalMinutes)
-    }
-
-    func setRandomClockMaxIntervalMinutes(_ value: Int) {
-        let sanitized = min(max(value, 1), 120)
-        maxIntervalMinutes = max(sanitized, minIntervalMinutes)
+    func setInterval(_ interval: RandomClockInterval) {
+        minIntervalMinutes = interval.minimum
+        maxIntervalMinutes = interval.maximum
     }
 
     private func startRandomClockLoop() {

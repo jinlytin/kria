@@ -3,24 +3,16 @@ import SwiftUI
 
 struct CustomsFeatureView: View {
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack(spacing: 12) {
-                CustomsWorkbenchIcon()
-                    .frame(width: WorkbenchIconMetrics.size, height: WorkbenchIconMetrics.size)
-                    .accessibilityLabel("抓包代理")
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("抓包代理").font(.system(size: 22, weight: .semibold))
-                    Text("网络代理 · 实时抓包 · Header 改写").font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
-                }
-                Spacer()
-                Button("使用") { CustomsWindowLauncher.showWindow() }
-                    .modifier(WorkbenchActionStyle(tone: .customs))
-            }
-            Text("检查 App 的请求与响应，复制为 cURL，使用 swimlane 等规则改写请求头。")
-                .font(.system(size: 13)).foregroundStyle(.secondary)
+        WorkbenchToolCard(title: "抓包代理", summary: "查看设备的请求与响应，检查请求头改写。",
+                          subtitle: "网络代理 · 实时抓包 · Header 改写") {
+            CustomsWorkbenchIcon()
+        } details: {
+            EmptyView()
+        } action: {
+            Button("打开抓包") { CustomsWindowLauncher.showWindow() }
+                .modifier(WorkbenchActionStyle(tone: .customs))
+                .accessibilityLabel("打开抓包代理工作区")
         }
-        .padding(20).frame(maxWidth: .infinity, alignment: .leading)
-        .modifier(WorkbenchCardStyle())
     }
 }
 
@@ -81,7 +73,7 @@ enum CustomsWindowLauncher {
         }
     }
     private static func showError(_ message: String) {
-        let alert = NSAlert(); alert.messageText = "无法打开海关"; alert.informativeText = message
+        let alert = NSAlert(); alert.messageText = "无法打开抓包代理"; alert.informativeText = message
         alert.alertStyle = .warning; alert.addButton(withTitle: "好"); alert.runModal()
     }
     static func showLocalWindow() {
@@ -92,7 +84,7 @@ enum CustomsWindowLauncher {
         let model = CustomsViewModel()
         let host = NSHostingController(rootView: CustomsWorkspaceView(vm: model))
         let window = NSWindow(contentViewController: host)
-        window.title = "海关 · Network Proxy"
+        window.title = "海关 · 抓包代理"
         window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
         window.isReleasedWhenClosed = false
         window.setFrameAutosaveName("KriaCustomsWorkspaceWindow")

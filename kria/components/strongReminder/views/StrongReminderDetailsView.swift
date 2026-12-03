@@ -14,12 +14,12 @@ struct StrongReminderDetailsView: View {
                     .font(.system(size: 18, weight: .medium))
                 VStack(alignment: .leading, spacing: 3) {
                     Text("提醒详情").font(.system(size: 19, weight: .semibold))
-                    Text("编辑后手动关闭保存").font(.system(size: 11)).foregroundStyle(.secondary)
+                    Text("修改将在收起时保存").font(.system(size: 11)).foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 4)
-                Button(action: onClose) { Label("完成", systemImage: "checkmark") }
+                Button(action: onClose) { Label("保存并收起", systemImage: "checkmark") }
                     .buttonStyle(.borderedProminent).tint(StrongReminderStyle.green)
-                    .keyboardShortcut("w", modifiers: .command)
+                    .keyboardShortcut(.escape, modifiers: [])
                     .help("保存修改并收起详情")
             }
             .padding(20)
@@ -101,19 +101,11 @@ struct StrongReminderDetailsView: View {
                     if entry != nil { withAnimation { proxy.scrollTo("schedule", anchor: .top) } }
                 }
             }
-            Divider().padding(.horizontal, 20)
-            HStack(spacing: 6) {
-                Image(systemName: "checkmark.shield").foregroundStyle(StrongReminderStyle.green)
-                Text("修改暂存 · 点击完成后保存").foregroundStyle(.secondary)
-                Spacer()
-            }
-            .font(.system(size: 11)).padding(20)
         }
         .font(.system(size: 13))
         .toggleStyle(.switch)
         .datePickerStyle(.field)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(WorkbenchSurface())
         .tint(StrongReminderStyle.blue)
         .environment(\.controlActiveState, .active)
     }

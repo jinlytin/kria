@@ -13,6 +13,7 @@ final class StrongReminderAlertCoordinator: NSObject, NSWindowDelegate, StrongRe
     private weak var store: StrongReminderStore?
     private let tonePlayer: any ReminderTonePlaying
     private var attentionRequest: Int?
+    private var isHandlingWindowClose = false
 
     init(tonePlayer: (any ReminderTonePlaying)? = nil) {
         self.tonePlayer = tonePlayer ?? RandomClockReminderTonePlayer()
@@ -43,6 +44,8 @@ final class StrongReminderAlertCoordinator: NSObject, NSWindowDelegate, StrongRe
 
     func refresh(store: StrongReminderStore) {
         if store.activeItems.isEmpty {
+            // When AppKit is already closing the window, windowWillClose owns cleanup.
+            guard !isHandlingWindowClose else { return }
             tonePlayer.stopRinging()
             cancelAttentionRequest()
             window?.delegate = nil
@@ -88,12 +91,15 @@ final class StrongReminderAlertCoordinator: NSObject, NSWindowDelegate, StrongRe
         cancelAttentionRequest()
         window?.delegate = nil
         window = nil
+        store = nil
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         // Closing is explicitly equivalent to snoozing, never silently losing an alert.
+        isHandlingWindowClose = true
+        defer { isHandlingWindowClose = false }
         if let store { store.snooze(ids: store.activeIDs) }
-        return false
+        return true
     }
 }
 
@@ -102,14 +108,18 @@ private struct StrongReminderAlertView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            HStack {
-                Spacer()
-                ReminderRingingIcon(accent: StrongReminderStyle.accent)
-                Spacer()
+            HStack(spacing: 16) {
+                ReminderRingingIcon(accent: StrongReminderStyle.accent, size: 32)
+                    .frame(width: 48)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("\(store.activeItems.count) 项提醒已到期")
+                        .font(.title2.bold())
+                        .accessibilityAddTraits(.isHeader)
+                    Text("弹窗不会自动关闭，可完成事项或稍后再提醒。")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
             }
-            Text("提醒时间到了！").font(.system(size: 26, weight: .bold))
-            Text("不会自动关闭；完成或稍后提醒后停止响铃。")
-                .font(.system(size: 13)).foregroundStyle(.secondary)
+            Divider()
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     ForEach(store.activeItems) { item in
@@ -130,7 +140,7 @@ private struct StrongReminderAlertView: View {
                                 .buttonStyle(StrongReminderButtonStyle(tone: .orange))
                                 Spacer()
                                 Button { store.setCompleted(id: item.id, completed: true) } label: {
-                                    Label("完成", systemImage: "checkmark")
+                                    Label("标记已完成", systemImage: "checkmark")
                                 }
                                 .buttonStyle(StrongReminderButtonStyle(tone: .green, emphasis: .prominent))
                             }
@@ -140,7 +150,7 @@ private struct StrongReminderAlertView: View {
                 }
             }
             HStack {
-                Text("关闭窗口 = 稍后 5 分钟").font(.caption).foregroundStyle(.secondary)
+                Text("关闭窗口会将全部延后 5 分钟").font(.caption).foregroundStyle(.secondary)
                 Spacer()
                 Menu {
                     ForEach([5, 15, 30, 60], id: \.self) { minutes in
@@ -154,6 +164,7 @@ private struct StrongReminderAlertView: View {
                     .modifier(StrongReminderControlSurface(tone: .orange, size: .compact))
                 }
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                .accessibilityHint("将所有到期事项延后所选时长")
             }
         }
         .padding(24).frame(width: 440, height: 500)

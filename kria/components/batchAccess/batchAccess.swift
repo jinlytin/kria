@@ -3,26 +3,16 @@ import SwiftUI
 
 struct BatchAccessFeatureView: View {
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack(spacing: 12) {
-                BatchAccessWorkbenchIcon()
-                    .frame(width: WorkbenchIconMetrics.size, height: WorkbenchIconMetrics.size)
-                    .accessibilityLabel("批量访问")
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("批量访问").font(.system(size: 22, weight: .semibold))
-                    Text("请求管理 · 双向编辑 · 批量执行")
-                        .font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
-                }
-                Spacer()
-                Button("使用") { BatchAccessWindowLauncher.showWindow() }
-                    .modifier(WorkbenchActionStyle(tone: .batchAccess))
-            }
-            Text("导入 cURL，编辑 URL、参数和 Body，实时同步请求并查看单次或批量响应。")
-                .font(.system(size: 13)).foregroundStyle(.secondary)
+        WorkbenchToolCard(title: "批量访问", summary: "导入 cURL，编辑 URL、参数和 Body，实时同步请求并查看单次或批量响应。",
+                          subtitle: "请求管理 · 双向编辑 · 批量执行") {
+            BatchAccessWorkbenchIcon()
+        } details: {
+            EmptyView()
+        } action: {
+            Button("打开工作区") { BatchAccessWindowLauncher.showWindow() }
+                .modifier(WorkbenchActionStyle(tone: .batchAccess))
+                .accessibilityLabel("打开批量访问工作区")
         }
-        .padding(20)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .modifier(WorkbenchCardStyle())
     }
 }
 
@@ -96,7 +86,7 @@ enum BatchAccessWindowLauncher {
         let viewModel = BatchAccessViewModel()
         let host = NSHostingController(rootView: BatchAccessPanelView(viewModel: viewModel))
         let window = NSWindow(contentViewController: host)
-        window.title = "批量访问 · Request Workspace"
+        window.title = "批量访问"
         window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
         window.isReleasedWhenClosed = false
         window.setFrameAutosaveName("KriaBatchAccessWorkspaceWindow")
@@ -137,13 +127,14 @@ private struct BatchAccessPanelView: View {
     @State private var importText = ""
     @State private var importError: String?
     @State private var requestToDelete: UUID?
+    @AppStorage("batchAccess.showsCurlEditor") private var showsCurlEditor = true
 
     var body: some View {
         VStack(spacing: 0) {
             workspaceHeader
             Divider()
             if let document = viewModel.selectedDocument {
-                BatchCurlSplitView {
+                BatchCurlSplitView(showsCurl: showsCurlEditor) {
                     HSplitView {
                         sidebar.frame(minWidth: 200, idealWidth: 240, maxWidth: 340)
                         BatchRequestResponseSplitView(viewModel: viewModel, document: document)
@@ -191,8 +182,16 @@ private struct BatchAccessPanelView: View {
                 .frame(width: 28, height: 28)
                 .accessibilityLabel("批量访问")
             Text("批量访问").font(.system(size: 15, weight: .semibold))
-            Text("/ Request Workspace").font(.system(size: 12)).foregroundStyle(.secondary)
             Spacer()
+            if viewModel.selectedDocument != nil {
+                Button {
+                    showsCurlEditor.toggle()
+                } label: {
+                    Label(showsCurlEditor ? "收起 cURL" : "显示 cURL", systemImage: "sidebar.right")
+                }
+                .buttonStyle(.bordered)
+                .help("显示或收起 cURL 编辑区，不影响请求同步")
+            }
             Label("本地自动保存", systemImage: "internaldrive")
                 .font(.system(size: 11)).foregroundStyle(.secondary)
             Button { presentImport() } label: { Label("导入 cURL", systemImage: "square.and.arrow.down") }
@@ -356,6 +355,7 @@ private struct BatchAccessPanelView: View {
 
 /// The secondary cURL editor starts at one sixth of the entire workspace width.
 struct BatchCurlSplitView<Main: View, Curl: View>: View {
+    var showsCurl = true
     @ViewBuilder var main: Main
     @ViewBuilder var curl: Curl
     @State private var curlFraction: CGFloat = 1.0 / 6.0
@@ -369,42 +369,43 @@ struct BatchCurlSplitView<Main: View, Curl: View>: View {
             let curlWidth = Self.curlWidth(workspaceWidth: width, fraction: curlFraction)
             HStack(spacing: 0) {
                 main
-                    .frame(width: max(0, width - Self.dividerWidth - curlWidth))
+                    .frame(width: showsCurl ? max(0, width - Self.dividerWidth - curlWidth) : width)
                     .clipped()
-                Rectangle()
-                    .fill(Color(nsColor: .controlBackgroundColor))
-                    .overlay { Divider() }
-                    .overlay { Capsule().fill(Color.secondary.opacity(0.5)).frame(width: 3, height: 30) }
-                    .frame(width: Self.dividerWidth)
-                    .contentShape(Rectangle())
-                    .onHover { hovering in
-                        if hovering { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() }
-                    }
-                    .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .named(splitSpace))
-                        .onChanged { value in
-                            guard width > 0 else { return }
-                            let start = dragStartFraction ?? curlWidth / width
-                            dragStartFraction = start
-                            curlFraction = Self.curlWidth(workspaceWidth: width,
-                                                          fraction: start - value.translation.width / width) / width
-                        }
-                        .onEnded { _ in dragStartFraction = nil })
-                    .accessibilityElement()
-                    .accessibilityLabel("调整 cURL 编辑区宽度")
-                    .accessibilityValue("cURL \(Int(width > 0 ? curlWidth / width * 100 : 0))%")
-                    .accessibilityAdjustableAction { direction in
-                        guard width > 0 else { return }
-                        let step: CGFloat = direction == .increment ? 0.05 : -0.05
-                        curlFraction = Self.curlWidth(workspaceWidth: width,
-                                                      fraction: curlWidth / width + step) / width
-                    }
-                    .help("左右拖动调整 cURL 编辑区宽度")
-                curl
-                    .frame(width: curlWidth)
-                    .clipped()
+                if showsCurl {
+                    divider(workspaceWidth: width, curlWidth: curlWidth)
+                    curl.frame(width: curlWidth).clipped()
+                }
             }
             .coordinateSpace(name: splitSpace)
         }
+    }
+
+    private func divider(workspaceWidth width: CGFloat, curlWidth: CGFloat) -> some View {
+        Rectangle()
+            .fill(Color(nsColor: .controlBackgroundColor))
+            .overlay { Divider() }
+            .overlay { Capsule().fill(Color.secondary.opacity(0.5)).frame(width: 3, height: 30) }
+            .frame(width: Self.dividerWidth)
+            .contentShape(Rectangle())
+            .pointerStyle(.frameResize(position: .leading, directions: .all))
+            .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .named(splitSpace))
+                .onChanged { value in
+                    guard width > 0 else { return }
+                    let start = dragStartFraction ?? curlWidth / width
+                    dragStartFraction = start
+                    curlFraction = Self.curlWidth(workspaceWidth: width,
+                                                  fraction: start - value.translation.width / width) / width
+                }
+                .onEnded { _ in dragStartFraction = nil })
+            .accessibilityElement()
+            .accessibilityLabel("调整 cURL 编辑区宽度")
+            .accessibilityValue("cURL \(Int(width > 0 ? curlWidth / width * 100 : 0))%")
+            .accessibilityAdjustableAction { direction in
+                guard width > 0 else { return }
+                let step: CGFloat = direction == .increment ? 0.05 : -0.05
+                curlFraction = Self.curlWidth(workspaceWidth: width, fraction: curlWidth / width + step) / width
+            }
+            .help("左右拖动调整 cURL 编辑区宽度")
     }
 
     static func curlWidth(workspaceWidth: CGFloat, fraction: CGFloat) -> CGFloat {

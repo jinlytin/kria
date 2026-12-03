@@ -43,7 +43,7 @@ struct CustomsWorkspaceView: View {
                 CustomsHostList(vm: vm)
                     .frame(minWidth: 210, idealWidth: 260, maxWidth: 380)
                 VSplitView {
-                    CustomsTransactionTable(vm: vm)
+                    CustomsTransactionTable(vm: vm, openConnectionHelp: { sheet = .help })
                         .frame(minHeight: 160, idealHeight: 290)
                     CustomsTransactionDetail(transaction: vm.selectedTransaction, vm: vm)
                         .frame(minHeight: 230, idealHeight: 340)
@@ -76,14 +76,18 @@ struct CustomsWorkspaceView: View {
                 .resizable().scaledToFit().frame(width: 30, height: 30)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
-                Text("海关").font(.headline)
-                Text("HTTP 调试代理").font(.caption).foregroundStyle(.secondary)
+                Text("海关 · 抓包代理").font(.headline)
+                Label(vm.isStarting ? "正在启动" : (vm.isRunning ? "代理运行中" : "代理已停止"),
+                      systemImage: vm.isRunning ? "checkmark.circle" : "circle")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             Divider().frame(height: 26)
             Button(action: vm.toggleProxy) {
                 Label(vm.isStarting ? "启动中…" : (vm.isRunning ? "停止代理" : "启动代理"),
                       systemImage: vm.isRunning ? "stop.fill" : "play.fill")
             }
+            .buttonStyle(.borderedProminent)
+            .tint(vm.isRunning ? Color(nsColor: .secondaryLabelColor) : nil)
             .disabled(vm.isStarting)
             .help("启停本地代理；不会自动设置系统网络代理")
             Button(action: vm.toggleRecording) {
@@ -110,14 +114,17 @@ struct CustomsWorkspaceView: View {
             .disabled(vm.selectedTransaction?.canCopyCurl != true)
             .help("仅完整且成功结束的 HTTP 请求可复制；CONNECT 隧道、截断、失败及进行中的请求不可完整重放")
             Button { sheet = .rules } label: { Image(systemName: "slider.horizontal.3") }
+                .accessibilityLabel("改写规则")
                 .help("编辑 Header 改写规则")
             Button { sheet = .certificate } label: {
                 Image(systemName: "checkmark.shield")
             }
+            .accessibilityLabel("证书管理")
             .help("证书管理：本机信任与手机配置")
             Button { sheet = .settings } label: { Image(systemName: "gearshape") }
+                .accessibilityLabel("代理与 HTTPS 设置")
                 .help("代理与 HTTPS 设置")
-            Button { sheet = .help } label: { Image(systemName: "questionmark.circle") }
+            Button { sheet = .help } label: { Label("连接指南", systemImage: "questionmark.circle") }
                 .help("连接设备与信任证书指南")
         }
         .buttonStyle(.bordered)
@@ -128,12 +135,15 @@ struct CustomsWorkspaceView: View {
         VStack(alignment: .leading, spacing: 5) {
             Divider()
             HStack(spacing: 8) {
-                Circle().fill(vm.isRunning ? Color.green : Color.secondary).frame(width: 7, height: 7)
-                Text(vm.isStarting ? "正在启动" : (vm.isRunning ? "代理运行中" : "代理已停止"))
-                Divider().frame(height: 12)
-                Text(vm.isRecording ? "录制中" : "录制已暂停 · 代理继续转发")
+                if vm.isRunning {
+                    Label(vm.isRecording ? "正在录制" : "录制已暂停 · 代理继续转发",
+                          systemImage: vm.isRecording ? "record.circle" : "pause.circle")
+                } else {
+                    Text(vm.isRecording ? "启动后自动录制" : "启动后不录制")
+                }
                 Spacer()
-                Text("显示 \(vm.filteredTransactions.count) / \(vm.transactions.count) 条 · 最多 1000 条 / 总正文 64 MiB")
+                Text("显示 \(vm.filteredTransactions.count) / \(vm.transactions.count) 条")
+                    .monospacedDigit()
             }
             HStack(spacing: 8) {
                 Label("本机代理", systemImage: "desktopcomputer")
@@ -146,7 +156,9 @@ struct CustomsWorkspaceView: View {
             }
             HStack(alignment: .top, spacing: 8) {
                 Label("手机 / 局域网", systemImage: "iphone")
-                if vm.localProxyAddresses.isEmpty {
+                if !vm.listenOnLAN {
+                    Text("当前仅允许本机连接")
+                } else if vm.localProxyAddresses.isEmpty {
                     Text("未检测到局域网 IPv4 地址，请连接 Wi-Fi 或有线网络后刷新。")
                         .foregroundStyle(.secondary)
                 } else {
@@ -166,9 +178,11 @@ struct CustomsWorkspaceView: View {
                     .scrollIndicators(.hidden)
                     .frame(height: 20)
                 }
-                Button(action: vm.refreshProxyAddresses) { Image(systemName: "arrow.clockwise") }
-                    .buttonStyle(.plain).help("刷新网卡地址（切换 Wi-Fi 或 VPN 后使用）")
-                    .accessibilityLabel("刷新代理地址")
+                if vm.listenOnLAN {
+                    Button(action: vm.refreshProxyAddresses) { Image(systemName: "arrow.clockwise") }
+                        .buttonStyle(.plain).help("刷新网卡地址（切换 Wi-Fi 或 VPN 后使用）")
+                        .accessibilityLabel("刷新代理地址")
+                }
             }
             Text(vm.listenOnLAN
                  ? "局域网地址按「服务器:端口」展示，请分开填写。手机需与 Mac 在同一网络；启动代理后生效。"
@@ -430,6 +444,7 @@ private struct CustomsPaneHeading: View {
 @MainActor
 private struct CustomsTransactionTable: View {
     @ObservedObject var vm: CustomsViewModel
+    let openConnectionHelp: () -> Void
 
     var body: some View {
         VStack(spacing: 0) {
@@ -473,15 +488,59 @@ private struct CustomsTransactionTable: View {
             }
             .overlay {
                 if vm.filteredTransactions.isEmpty {
-                    ContentUnavailableView {
-                        Label(vm.transactions.isEmpty ? "尚无抓包记录" : "没有匹配的请求", systemImage: "network")
-                    } description: {
-                        Text(vm.transactions.isEmpty ? "启动代理、保持录制，并让客户端使用此代理。" : "调整左侧请求树检索、顶部搜索或节点选择。")
-                    }
-                    .allowsHitTesting(false)
+                    emptyState
                 }
             }
         }
+    }
+
+    @ViewBuilder
+    private var emptyState: some View {
+        if !vm.transactions.isEmpty {
+            ContentUnavailableView {
+                Label("没有匹配的请求", systemImage: "magnifyingglass")
+            } description: {
+                Text("顶部搜索、请求树检索和节点选择会叠加。")
+            } actions: {
+                Button("清除全部筛选", action: vm.resetRequestFilters)
+            }
+        } else if vm.isStarting {
+            ContentUnavailableView {
+                Label("正在启动代理", systemImage: "hourglass")
+            } description: {
+                Text("启动后会显示设备接入提示。")
+            }
+        } else if !vm.isRunning {
+            ContentUnavailableView {
+                Label("先启动抓包代理", systemImage: "network")
+            } description: {
+                Text("启动代理不会自动更改系统或手机的网络设置。")
+            } actions: {
+                Button("启动代理", action: vm.toggleProxy).buttonStyle(.borderedProminent)
+            }
+        } else if !vm.isRecording {
+            ContentUnavailableView {
+                Label("录制已暂停", systemImage: "pause.circle")
+            } description: {
+                Text("代理仍在转发；恢复录制后才会显示新请求。")
+            } actions: {
+                Button("继续录制", action: vm.toggleRecording).buttonStyle(.borderedProminent)
+            }
+        } else {
+            ContentUnavailableView {
+                Label("代理已启动，等待请求", systemImage: "antenna.radiowaves.left.and.right")
+            } description: {
+                Text(connectionPrompt)
+            } actions: {
+                Button("查看连接指南", action: openConnectionHelp).buttonStyle(.borderedProminent)
+            }
+        }
+    }
+
+    private var connectionPrompt: String {
+        if !vm.listenOnLAN { return "本机可使用 \(vm.endpoint)。当前仅允许本机连接。" }
+        if vm.localProxyAddresses.isEmpty { return "本机可使用 \(vm.endpoint)。手机接入前，请连接局域网并刷新地址。" }
+        return "本机可使用 \(vm.endpoint)。手机请使用底栏的局域网地址。"
     }
 
     private func copy(id: UUID?, original: Bool) {

@@ -78,7 +78,12 @@ struct BatchResponseView: View {
                     Picker("响应格式", selection: $pretty) {
                         Text("Pretty").tag(true)
                         Text("Raw").tag(false)
-                    }.labelsHidden().pickerStyle(.segmented).frame(width: 112).controlSize(.mini)
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .controlSize(.regular)
+                    .frame(width: 148)
+                    .help("在格式化和原始响应之间切换")
                 }
                 if let record = document.selectedResponse, tab != .history {
                     Button { BatchAccessStyle.copy(responseText(record)) } label: { Image(systemName: "doc.on.doc") }
@@ -86,6 +91,7 @@ struct BatchResponseView: View {
                 }
             }
             .padding(.horizontal, 14)
+            .frame(minHeight: 38)
             .background(Color(nsColor: .controlBackgroundColor).opacity(0.65))
             Divider()
             if tab == .history {

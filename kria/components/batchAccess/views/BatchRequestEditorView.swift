@@ -10,6 +10,11 @@ struct BatchRequestEditorView: View {
     @State private var tab: RequestEditorTab = .params
     @State private var urlDraft = ""
     @FocusState private var isURLFocused: Bool
+    @State private var pendingRun: RunMode?
+
+    private enum RunMode {
+        case single, batch
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -23,7 +28,10 @@ struct BatchRequestEditorView: View {
         }
         .background(Color(nsColor: .textBackgroundColor))
         .onAppear { urlDraft = document.request.url }
-        .onChange(of: document.id) { _, _ in urlDraft = document.request.url }
+        .onChange(of: document.id) { _, _ in
+            urlDraft = document.request.url
+            pendingRun = nil
+        }
         .onChange(of: document.request.url) { _, value in
             // Own keystrokes already updated the draft; external cURL/Params edits
             // must still refresh the URL even if this field retains focus.
@@ -31,6 +39,27 @@ struct BatchRequestEditorView: View {
         }
         .onChange(of: isURLFocused) { _, focused in
             if !focused { urlDraft = document.request.url }
+        }
+        .alert("替换上一轮响应？", isPresented: Binding(
+            get: { pendingRun != nil }, set: { if !$0 { pendingRun = nil } }
+        ), presenting: pendingRun) { mode in
+            Button("取消", role: .cancel) {}
+            Button(mode == .batch ? "执行批量" : "发送一次") {
+                viewModel.start(document.id, batch: mode == .batch)
+            }
+        } message: { mode in
+            let count = mode == .batch ? document.batchSchedule?.count ?? 0 : 1
+            Text("计划向 \(document.targetAuthority ?? "当前地址") 发送 \(count.formatted()) 次请求，并替换上一轮的 \(document.records.count.formatted()) 条响应。")
+        }
+    }
+
+    private func requestRun(_ mode: RunMode) {
+        guard !document.isRunning, document.parseError == nil,
+              mode == .single || document.batchSchedule != nil else { return }
+        if document.records.isEmpty {
+            viewModel.start(document.id, batch: mode == .batch)
+        } else {
+            pendingRun = mode
         }
     }
 
@@ -41,7 +70,7 @@ struct BatchRequestEditorView: View {
                 .textFieldStyle(.plain).font(.system(size: 13, weight: .semibold))
                 .help("编辑请求名称")
             Spacer()
-            Text("REQUEST").font(.system(size: 10, weight: .semibold, design: .monospaced)).foregroundStyle(.tertiary)
+            Text("请求").font(.caption).foregroundStyle(.secondary)
         }.padding(.horizontal, 16).padding(.top, 14).padding(.bottom, 10)
     }
 
@@ -65,7 +94,8 @@ struct BatchRequestEditorView: View {
                 ))
                 .textFieldStyle(.plain).font(.system(size: 12, design: .monospaced))
                 .focused($isURLFocused)
-                .onSubmit { viewModel.start(document.id, batch: false) }
+                .accessibilityLabel("请求 URL")
+                .onSubmit { requestRun(.single) }
             }
             .padding(10)
             .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
@@ -74,8 +104,8 @@ struct BatchRequestEditorView: View {
                 Button(document.isStopping ? "停止中…" : "停止") { viewModel.stop(document.id) }
                     .buttonStyle(.bordered).disabled(document.isStopping)
             } else {
-                Button { viewModel.start(document.id, batch: false) } label: {
-                    Label("发送", systemImage: "paperplane.fill")
+                Button { requestRun(.single) } label: {
+                    Label("发送一次", systemImage: "paperplane.fill")
                 }
                 .buttonStyle(.borderedProminent).controlSize(.large)
                 .disabled(document.parseError != nil)
@@ -100,6 +130,7 @@ struct BatchRequestEditorView: View {
                         if tab == item { Rectangle().fill(BatchAccessStyle.accent).frame(height: 2) }
                     }
                 }.buttonStyle(.plain)
+                    .accessibilityAddTraits(tab == item ? .isSelected : [])
             }
             Spacer(minLength: 0)
         }.padding(.horizontal, 16)
@@ -174,24 +205,49 @@ struct BatchRequestEditorView: View {
             HStack(spacing: 8) {
                 Label("批量执行", systemImage: "square.stack.3d.up").font(.system(size: 11, weight: .semibold))
                 Spacer()
-                Text("次/秒").font(.system(size: 10)).foregroundStyle(.secondary)
-                TextField("10", text: documentBinding(\.requestsPerSecondText)).textFieldStyle(.roundedBorder).frame(width: 48)
-                Text("秒").font(.system(size: 10)).foregroundStyle(.secondary)
-                TextField("3", text: documentBinding(\.durationText)).textFieldStyle(.roundedBorder).frame(width: 48)
+                Text("次/秒").font(.caption).foregroundStyle(.secondary)
+                TextField("10", text: documentBinding(\.requestsPerSecondText))
+                    .textFieldStyle(.roundedBorder).frame(width: 48).accessibilityLabel("批量频率（次每秒）")
+                Text("秒").font(.caption).foregroundStyle(.secondary)
+                TextField("3", text: documentBinding(\.durationText))
+                    .textFieldStyle(.roundedBorder).frame(width: 48).accessibilityLabel("批量时长（秒）")
                 Picker("调度方式", selection: documentBinding(\.dispatchMode)) {
                     ForEach(BatchDispatchMode.allCases) { mode in Text(mode.title).tag(mode) }
                 }.labelsHidden().frame(width: 110)
-                Button("执行") { viewModel.start(document.id, batch: true) }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(document.isRunning || document.parseError != nil)
+                Button("执行批量") { requestRun(.batch) }
+                    .buttonStyle(.bordered)
+                    .disabled(document.isRunning || document.parseError != nil || document.batchSchedule == nil)
             }.controlSize(.small)
-            HStack(spacing: 6) {
-                if document.isRunning { ProgressView().controlSize(.mini) }
-                Text(document.status).font(.system(size: 10))
-                    .foregroundStyle(document.hasError ? Color.red : .secondary)
-                Spacer()
+            if let error = document.parseError {
+                Label(error, systemImage: "exclamationmark.circle")
+                    .foregroundStyle(.primary)
+            } else if let schedule = document.batchSchedule {
+                if !document.isRunning {
+                    Label("计划 \(schedule.count.formatted()) 次 · \(document.targetAuthority ?? "当前地址")",
+                          systemImage: "info.circle")
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            } else {
+                Label(BatchSchedule.invalidConfiguration, systemImage: "exclamationmark.circle")
+                    .foregroundStyle(.primary)
+            }
+            if document.isRunning && !document.isStopping && document.plannedRequestCount > 1 {
+                ProgressView(value: Double(document.finishedRequestCount), total: Double(document.plannedRequestCount)) {
+                    Text("已结束 \(document.finishedRequestCount.formatted()) / \(document.plannedRequestCount.formatted()) 次")
+                        .monospacedDigit()
+                }
+                .controlSize(.small)
+                .frame(maxWidth: 260)
+            } else if document.isRunning || document.status != BatchRequestDocument.idleStatus {
+                HStack(spacing: 6) {
+                    if document.isRunning { ProgressView().controlSize(.mini) }
+                    Text(document.status)
+                        .foregroundStyle(document.hasError ? Color.red : .secondary)
+                }
             }
         }
+        .font(.caption)
         .padding(.horizontal, 12).padding(.vertical, 10)
         .background(Color(nsColor: .controlBackgroundColor).opacity(0.5))
     }

@@ -1,6 +1,7 @@
 import AppKit
 import AVFoundation
 import Combine
+import VideoToolbox
 
 @MainActor
 private final class DynamicThemeResourceLocator: NSObject {}
@@ -27,7 +28,19 @@ private final class DynamicThemeWindow: NSPanel {
 
 @MainActor
 final class DynamicThemePlayerView: NSView, NSMenuItemValidation {
-    let playerLayer = AVPlayerLayer()
+    private weak var player: AVPlayer?
+    private weak var videoItem: AVPlayerItem?
+    private let videoOutput = AVPlayerItemVideoOutput(pixelBufferAttributes: [
+        kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
+    ])
+    private var frameTimer: Timer?
+    private var videoFrame: CGImage?
+    var isReadyForDisplay: Bool { videoFrame != nil }
+    var videoRect: NSRect {
+        guard let videoFrame else { return .zero }
+        return AVMakeRect(aspectRatio: NSSize(width: videoFrame.width, height: videoFrame.height),
+                          insideRect: bounds.insetBy(dx: 12 * contentScale, dy: 8 * contentScale))
+    }
     var onActivate: (() -> Void)?
     var onPlay: (() -> Void)?
     var onMove: ((NSPoint) -> Void)?
@@ -46,14 +59,9 @@ final class DynamicThemePlayerView: NSView, NSMenuItemValidation {
 
     init(player: AVPlayer, onQuit: @escaping @MainActor () -> Void = { NSApplication.shared.terminate(nil) }) {
         self.onQuit = onQuit
+        self.player = player
         super.init(frame: .zero)
-        wantsLayer = true
-        layer?.backgroundColor = NSColor.clear.cgColor
-        playerLayer.player = player
-        playerLayer.backgroundColor = NSColor.clear.cgColor
-        playerLayer.isOpaque = false
-        playerLayer.videoGravity = .resizeAspect
-        layer?.addSublayer(playerLayer)
+        setVideoItem(player.currentItem)
         setAccessibilityElement(true)
         setAccessibilityRole(.button)
         setAccessibilityLabel("桌宠")
@@ -70,7 +78,7 @@ final class DynamicThemePlayerView: NSView, NSMenuItemValidation {
         let actions = [
             ("切换桌宠", #selector(switchPet(_:))),
             ("隐藏桌宠", #selector(hidePet(_:))),
-            ("退出", #selector(quitApplication(_:)))
+            ("退出 Kria 工作台", #selector(quitApplication(_:)))
         ]
         for (title, action) in actions {
             let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
@@ -148,12 +156,52 @@ final class DynamicThemePlayerView: NSView, NSMenuItemValidation {
         addCursorRect(bounds, cursor: interaction?.isDragging == true ? .closedHand : .openHand)
     }
 
-    override func layout() {
-        super.layout()
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        playerLayer.frame = bounds.insetBy(dx: 12 * contentScale, dy: 8 * contentScale)
-        CATransaction.commit()
+    func setVideoItem(_ item: AVPlayerItem?) {
+        if let videoItem { videoItem.remove(videoOutput) }
+        videoItem = item
+        item?.add(videoOutput)
+        videoFrame = nil
+        needsDisplay = true
+    }
+
+    func setRenderingActive(_ active: Bool, finalTime: CMTime? = nil) {
+        if active {
+            guard frameTimer == nil else { return }
+            updateVideoFrame()
+            let timer = Timer(timeInterval: 1.0 / 30.0, repeats: true) { [weak self] timer in
+                MainActor.assumeIsolated {
+                    guard let self else { timer.invalidate(); return }
+                    self.updateVideoFrame()
+                }
+            }
+            frameTimer = timer
+            // Keep the rendered shape in sync while AppKit tracks a drag or displays a menu.
+            RunLoop.main.add(timer, forMode: .common)
+        } else {
+            if frameTimer != nil || finalTime != nil { updateVideoFrame(at: finalTime) }
+            frameTimer?.invalidate()
+            frameTimer = nil
+        }
+    }
+
+    private func updateVideoFrame(at itemTime: CMTime? = nil) {
+        guard let player, let videoItem, player.currentItem === videoItem else { return }
+        let time = itemTime ?? player.currentTime()
+        guard videoOutput.hasNewPixelBuffer(forItemTime: time),
+              let buffer = videoOutput.copyPixelBuffer(forItemTime: time, itemTimeForDisplay: nil) else { return }
+        var image: CGImage?
+        guard VTCreateCGImageFromCVPixelBuffer(buffer, options: nil, imageOut: &image) == noErr,
+              let image else { return }
+        videoFrame = image
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let context = NSGraphicsContext.current?.cgContext else { return }
+        // AVPlayerLayer is composited separately and presents a rectangular hit region.
+        // Drawing into the window backing lets WindowServer use the matching pixel alpha.
+        context.clear(dirtyRect)
+        if let videoFrame { context.draw(videoFrame, in: videoRect) }
     }
 }
 
@@ -163,7 +211,7 @@ final class DynamicThemeWindowController: NSObject, ObservableObject {
     static let shared = DynamicThemeWindowController()
     static let footprintScale: CGFloat = sqrt(0.5)
     @Published private(set) var isPetEnabled = true
-    var toggleTitle: String { isPetEnabled ? "收起桌宠" : "开启桌宠" }
+    var toggleTitle: String { isPetEnabled ? "隐藏桌宠" : "显示桌宠" }
     private(set) var themeWindow: NSWindow?
     private(set) var player: AVPlayer?
     private(set) var isPlayingAnimation = false
@@ -176,6 +224,7 @@ final class DynamicThemeWindowController: NSObject, ObservableObject {
     private var activationGeneration = UUID()
     private var itemGeneration = UUID()
     private var playbackEndObserver: NSObjectProtocol?
+    private var playbackStatusObserver: NSKeyValueObservation?
     private let assetURLs: [URL]
     private var assetIndex = 0
 
@@ -209,7 +258,6 @@ final class DynamicThemeWindowController: NSObject, ObservableObject {
         window.isOpaque = false
         window.backgroundColor = .clear
         window.hasShadow = false
-        window.ignoresMouseEvents = false
         window.isMovable = false
         window.hidesOnDeactivate = false
         window.canHide = false
@@ -225,7 +273,7 @@ final class DynamicThemeWindowController: NSObject, ObservableObject {
         window.contentView = view
         self.player = player
         themeWindow = window
-        observePlaybackEnd(for: item)
+        observePlayback(of: item)
         center.addObserver(self, selector: #selector(screenParametersChanged),
                            name: NSApplication.didChangeScreenParametersNotification, object: nil)
         center.addObserver(self, selector: #selector(applicationWillTerminate),
@@ -242,14 +290,15 @@ final class DynamicThemeWindowController: NSObject, ObservableObject {
         needsInitialPlayback = false
         player.pause()
         let item = AVPlayerItem(url: assetURLs[assetIndex])
-        observePlaybackEnd(for: item)
+        observePlayback(of: item)
+        (themeWindow?.contentView as? DynamicThemePlayerView)?.setVideoItem(item)
         player.replaceCurrentItem(with: item)
         isPlayingAnimation = true
         refreshVisibility() // A new item starts at zero; keep the same player and window position.
     }
 
-    private func observePlaybackEnd(for item: AVPlayerItem) {
-        stopObservingPlaybackEnd()
+    private func observePlayback(of item: AVPlayerItem) {
+        stopObservingPlayback()
         let generation = itemGeneration
         playbackEndObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main
@@ -259,12 +308,24 @@ final class DynamicThemeWindowController: NSObject, ObservableObject {
                 self.animationEnded()
             }
         }
+        playbackStatusObserver = item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
+            guard item.status == .failed else { return }
+            Task { @MainActor [weak self] in
+                guard let self, self.itemGeneration == generation else { return }
+                self.playbackGeneration = UUID()
+                self.isSeeking = false
+                self.isPlayingAnimation = false
+                self.refreshVisibility()
+            }
+        }
     }
 
-    private func stopObservingPlaybackEnd() {
+    private func stopObservingPlayback() {
         itemGeneration = UUID()
         if let playbackEndObserver { NotificationCenter.default.removeObserver(playbackEndObserver) }
         playbackEndObserver = nil
+        playbackStatusObserver?.invalidate()
+        playbackStatusObserver = nil
     }
 
     private func initialFrame(beside parent: NSWindow) -> NSRect {
@@ -321,14 +382,17 @@ final class DynamicThemeWindowController: NSObject, ObservableObject {
 
     private func refreshVisibility() {
         guard let themeWindow else { return }
+        let view = themeWindow.contentView as? DynamicThemePlayerView
         if isPetEnabled {
             if !themeWindow.isVisible { themeWindow.orderFrontRegardless() }
             if needsInitialPlayback {
                 needsInitialPlayback = false
                 isPlayingAnimation = true
             }
+            view?.setRenderingActive(isPlayingAnimation)
             if isPlayingAnimation && !isSeeking && player?.rate == 0 { player?.play() }
         } else {
+            view?.setRenderingActive(false)
             player?.pause()
             if themeWindow.isVisible { themeWindow.orderOut(nil) }
         }
@@ -352,7 +416,7 @@ final class DynamicThemeWindowController: NSObject, ObservableObject {
 
     // A single click replays without activating the app or restoring a minimized window.
     func playAnimationOnce() {
-        guard isPetEnabled, let player else { return }
+        guard isPetEnabled, let player, let item = player.currentItem, item.status != .failed else { return }
         needsInitialPlayback = false
         isPlayingAnimation = true
         isSeeking = true
@@ -379,10 +443,9 @@ final class DynamicThemeWindowController: NSObject, ObservableObject {
 
     func close() {
         NotificationCenter.default.removeObserver(self)
-        stopObservingPlaybackEnd()
+        stopObservingPlayback()
         playbackGeneration = UUID()
         player?.pause()
-        player?.replaceCurrentItem(with: nil)
         if let themeWindow {
             themeWindow.parent?.removeChildWindow(themeWindow)
             let view = themeWindow.contentView as? DynamicThemePlayerView
@@ -391,10 +454,12 @@ final class DynamicThemeWindowController: NSObject, ObservableObject {
             view?.onMove = nil
             view?.onHide = nil
             view?.onSwitch = nil
-            view?.playerLayer.player = nil
+            view?.setRenderingActive(false)
+            view?.setVideoItem(nil)
             themeWindow.close()
         }
         themeWindow = nil
+        player?.replaceCurrentItem(with: nil)
         player = nil
         detachFromWorkbench()
         reopenWorkbench = nil
@@ -436,6 +501,9 @@ final class DynamicThemeWindowController: NSObject, ObservableObject {
         guard duration.isFinite, position.isFinite, duration > 0, position >= duration - 0.01 else { return }
         isPlayingAnimation = false
         player.pause()
+        // The video's end time is outside its last sample. Keep the final visible frame when polling stops.
+        (themeWindow?.contentView as? DynamicThemePlayerView)?
+            .setRenderingActive(false, finalTime: item.duration - CMTime(value: 1, timescale: 1000))
     }
 
     @objc private func parentClosed(_ notification: Notification) { detachFromWorkbench() }

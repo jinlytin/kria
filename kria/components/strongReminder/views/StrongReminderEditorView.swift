@@ -18,6 +18,7 @@ struct StrongReminderEditorView: View {
         self.onDetailsChanged = onDetailsChanged
     }
     @Environment(\.colorScheme) private var colorScheme
+    @AppStorage(WorkbenchTheme.storageKey) private var theme = WorkbenchTheme.none
     @State private var search = ""
     @State private var showCompleted = false
     @State private var sort: StrongReminderSort = .manual
@@ -42,12 +43,19 @@ struct StrongReminderEditorView: View {
     }
 
     var body: some View {
+        let inlineDetails = detailsSession.selectedID != nil && detailsSession.usesInlineDetails
         HStack(spacing: 0) {
-            listPane.frame(width: detailsSession.editorWidth)
+            listPane
+                .frame(width: detailsSession.editorWidth)
+                .frame(width: inlineDetails ? 0 : detailsSession.editorWidth, alignment: .leading)
+                .clipped()
+                .opacity(inlineDetails ? 0 : 1)
+                .accessibilityHidden(inlineDetails)
+                .allowsHitTesting(!inlineDetails)
             if detailsSession.selectedID != nil {
                 StrongReminderDetailsView(item: $detailsSession.draft, entry: detailsSession.entry,
                                           onClose: detailsSession.close)
-                    .frame(width: StrongReminderDetailsLayout.width)
+                    .frame(width: inlineDetails ? detailsSession.editorWidth : StrongReminderDetailsLayout.width)
                     .overlay(alignment: .leading) {
                         Rectangle().fill(StrongReminderStyle.blue.opacity(0.18)).frame(width: 1)
                             .allowsHitTesting(false)
@@ -57,7 +65,7 @@ struct StrongReminderEditorView: View {
         }
         .overlayPreferenceValue(StrongReminderSourceAnchorsKey.self) { anchors in
             GeometryReader { geometry in
-                if let id = detailsSession.selectedID,
+                if !inlineDetails, let id = detailsSession.selectedID,
                    let source = anchors.buttons[StrongReminderSource(id: id, entry: detailsSession.entry)] ??
                                 anchors.buttons[StrongReminderSource(id: id, entry: nil)],
                    let list = anchors.list,
@@ -75,8 +83,15 @@ struct StrongReminderEditorView: View {
             .allowsHitTesting(false)
             .accessibilityHidden(true)
         }
+        .background(WorkbenchSurface(theme: theme))
         .clipShape(RoundedRectangle(cornerRadius: 10))
-        .onChange(of: detailsSession.selectedID) { _, _ in onDetailsChanged?() }
+        .onChange(of: detailsSession.selectedID) { _, id in
+            if id != nil { focusedID = nil }
+            onDetailsChanged?()
+        }
+        .onChange(of: detailsSession.selectedID.map { store.item(id: $0) != nil }) { _, exists in
+            if exists == false { detailsSession.close() }
+        }
     }
 
     private var listPane: some View {
@@ -119,10 +134,10 @@ struct StrongReminderEditorView: View {
                 Button(action: addReminder) { Label("新提醒事项", systemImage: "plus.circle.fill") }
                     .buttonStyle(.borderedProminent)
                     .tint(StrongReminderStyle.blue)
-                    .keyboardShortcut("n", modifiers: .command)
+                    .keyboardShortcut("n", modifiers: [.command, .shift])
                     .disabled(store.persistenceError != nil)
                 Spacer()
-                Text("自动保存").font(.caption).foregroundStyle(.secondary)
+                Text("列表修改自动保存").font(.caption).foregroundStyle(.secondary)
             }
             .padding(.horizontal, 24).padding(.vertical, 18)
             if let error = store.persistenceError {
@@ -130,7 +145,6 @@ struct StrongReminderEditorView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(WorkbenchSurface())
         .overlay(alignment: .leading) {
             Rectangle().fill(Color.primary.opacity(0.10)).frame(width: 1)
                 .allowsHitTesting(false)
@@ -172,7 +186,7 @@ struct StrongReminderEditorView: View {
                     .buttonStyle(StrongReminderButtonStyle(tone: .neutral, emphasis: .quiet, size: .icon))
                     .help("收起强力提醒侧栏，定时提醒继续运行")
                     .accessibilityLabel("收起强力提醒侧栏")
-                    .keyboardShortcut(detailsSession.selectedID == nil ? KeyboardShortcut("w", modifiers: .command) : nil)
+                    .keyboardShortcut(detailsSession.selectedID == nil ? KeyboardShortcut(.escape, modifiers: []) : nil)
                 }
             }
             HStack(spacing: 8) {

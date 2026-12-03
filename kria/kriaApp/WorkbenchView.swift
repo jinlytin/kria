@@ -3,7 +3,7 @@ import SwiftUI
 
 public struct WorkbenchView: View {
     @ObservedObject private var desktopPet: DynamicThemeWindowController
-    @AppStorage("workbench.backgroundTheme") private var theme = WorkbenchTheme.none
+    @AppStorage(WorkbenchTheme.storageKey) private var theme = WorkbenchTheme.none
     @State private var paletteState = PaletteState.closed
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private let reopenWorkbench: () -> Void
@@ -20,35 +20,18 @@ public struct WorkbenchView: View {
     }
 
     public var body: some View {
-        ZStack {
+        GeometryReader { geometry in
+            let cardWidth = geometry.size.width - 2 * WorkbenchPaletteLayout.contentInset
             ScrollView {
                 VStack(alignment: .leading, spacing: WorkbenchPaletteLayout.sectionSpacing) {
-                    HStack(alignment: .center) {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("工作台")
-                                .font(.system(size: 30, weight: .bold))
-                                .tracking(0.5)
-                                .accessibilityAddTraits(.isHeader)
-                            Text("轻盈、专注的效率工具集合")
-                                .font(.system(size: 13, weight: .medium))
-                                .foregroundStyle(.secondary)
-                        }
-                        .frame(minHeight: WorkbenchPaletteLayout.headerMinHeight, alignment: .topLeading)
-                        Spacer()
-                        Color.clear
-                            .frame(width: WorkbenchPaletteLayout.menuSize.width, height: WorkbenchPaletteLayout.triggerSize)
-                            .accessibilityHidden(true)
-                            .allowsHitTesting(false)
-                            .anchorPreference(key: WorkbenchPaletteAnchor.self, value: .bounds) { $0 }
-                    }
-
+                    header
                     BatchAccessFeatureView()
                     CustomsFeatureView()
-                    RandomClockFeatureView()
+                    RandomClockFeatureView(showsDetailsOnRight: cardWidth >= 960)
                     StrongReminderFeatureView()
                 }
                 .padding(WorkbenchPaletteLayout.contentInset)
-                .frame(minWidth: 900, alignment: .topLeading)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
             .onScrollGeometryChange(for: CGFloat.self, of: { $0.contentOffset.y }) { _, _ in
                 paletteState = .closed
@@ -76,7 +59,11 @@ public struct WorkbenchView: View {
                                      onSelect: {
                                          desktopPet.setPetEnabled(!desktopPet.isPetEnabled)
                                          paletteState = .closed
-                                     }, onToggleThemePicker: toggleThemePicker)
+                                     }, onToggleThemePicker: toggleThemePicker,
+                                     onOpenManual: {
+                                         paletteState = .closed
+                                         WorkbenchManualWindow.show()
+                                     })
                         .position(x: menu.midX, y: menu.midY)
                     if paletteState == .themes {
                         let row = WorkbenchPaletteLayout.themeRowFrame(relativeTo: menu)
@@ -97,6 +84,27 @@ public struct WorkbenchView: View {
         .onAppear { StrongReminderStore.shared.start() }
     }
 
+    private var header: some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("工作台")
+                    .font(.system(size: 30, weight: .bold))
+                    .tracking(0.5)
+                    .accessibilityAddTraits(.isHeader)
+                Text("轻盈、专注的效率工具集合")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(.secondary)
+            }
+            .frame(minHeight: WorkbenchPaletteLayout.headerMinHeight, alignment: .topLeading)
+            Spacer()
+            Color.clear
+                .frame(width: WorkbenchPaletteLayout.menuSize.width, height: WorkbenchPaletteLayout.triggerSize)
+                .accessibilityHidden(true)
+                .allowsHitTesting(false)
+                .anchorPreference(key: WorkbenchPaletteAnchor.self, value: .bounds) { $0 }
+        }
+    }
+
     private func toggleThemePicker() {
         withAnimation(reduceMotion ? nil : .easeOut(duration: 0.19)) {
             paletteState = paletteState == .themes ? .palette : .themes
@@ -113,6 +121,8 @@ private enum WorkbenchPaletteAnchor: PreferenceKey {
 
 enum WorkbenchTheme: String, CaseIterable {
     case none, silverBlue, creamYellow, mistBlue, mintGreen, lavender, cherryPink, peachOrange
+
+    static let storageKey = "workbench.backgroundTheme"
 
     var title: String {
         switch self {
@@ -145,9 +155,10 @@ nonisolated enum WorkbenchPaletteLayout {
     static let tileWidth: CGFloat = 36
     static let menuGap: CGFloat = 5
     static let menuSize = size(tileWidth: tileWidth, gap: menuGap)
-    static let triggerSize: CGFloat = 38
-    static let miniatureTileWidth: CGFloat = 8
-    static let miniatureGap: CGFloat = 1.8
+    static let triggerSize: CGFloat = 44
+    static let miniatureTileWidth: CGFloat = 11
+    static let miniatureGap: CGFloat = 2.2
+    static let verticalLift: CGFloat = 4
     static let themeSwatchSide: CGFloat = 32
     static let themeSwatchSpacing: CGFloat = 8
     static let themeRowGap: CGFloat = 12
@@ -159,7 +170,7 @@ nonisolated enum WorkbenchPaletteLayout {
     static let headerMinHeight = max(triggerSize, menuSize.height - 2 * (min(contentInset, sectionSpacing) - menuClearance))
 
     static func menuFrame(relativeTo anchor: CGRect) -> CGRect {
-        CGRect(x: anchor.midX - menuSize.width / 2, y: anchor.midY - menuSize.height / 2,
+        CGRect(x: anchor.midX - menuSize.width / 2, y: anchor.midY - menuSize.height / 2 - verticalLift,
                width: menuSize.width, height: menuSize.height)
     }
 
@@ -183,14 +194,14 @@ nonisolated enum WorkbenchPaletteLayout {
     }
 
     enum Slot: CaseIterable, Hashable {
-        case center, themePicker, upperLeft, upperRight, desktopPet, lowerRight, lowerLeft
+        case center, themePicker, upperLeft, manual, desktopPet, lowerRight, lowerLeft
 
         var theme: WorkbenchTheme {
             switch self {
             case .center: .silverBlue
             case .themePicker: .creamYellow
             case .upperLeft: .mistBlue
-            case .upperRight: .mintGreen
+            case .manual: .mintGreen
             case .desktopPet: .lavender
             case .lowerRight: .cherryPink
             case .lowerLeft: .peachOrange
@@ -203,7 +214,7 @@ nonisolated enum WorkbenchPaletteLayout {
             case .center: return .zero
             case .themePicker: return CGSize(width: -pitch, height: 0)
             case .upperLeft: return CGSize(width: -pitch / 2, height: -row)
-            case .upperRight: return CGSize(width: pitch / 2, height: -row)
+            case .manual: return CGSize(width: pitch / 2, height: -row)
             case .desktopPet: return CGSize(width: pitch, height: 0)
             case .lowerRight: return CGSize(width: pitch / 2, height: row)
             case .lowerLeft: return CGSize(width: -pitch / 2, height: row)
@@ -230,9 +241,11 @@ struct WorkbenchPalette: View {
     let onToggle: () -> Void
     let onSelect: () -> Void
     var onToggleThemePicker: () -> Void = {}
+    var onOpenManual: () -> Void = {}
     @State private var centerHovered = false
     @State private var petHovered = false
     @State private var themePickerHovered = false
+    @State private var manualHovered = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -260,7 +273,8 @@ struct WorkbenchPalette: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel(centerTitle)
-            .help(centerTitle)
+            .accessibilityValue(isExpanded ? "已展开" : "已收起")
+            .help("\(centerTitle)：背景主题色、桌宠和操作手册")
             .onHover { centerHovered = $0 }
             .position(center)
 
@@ -276,6 +290,17 @@ struct WorkbenchPalette: View {
                 .onHover { themePickerHovered = $0 }
                 .onDisappear { themePickerHovered = false }
                 .position(WorkbenchPaletteLayout.position(of: .themePicker, isExpanded: true))
+
+                Button(action: onOpenManual) {
+                    Color.clear.frame(width: tile.width, height: tile.height)
+                        .contentShape(WorkbenchPaletteHexagon())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(WorkbenchManualView.title)
+                .help(WorkbenchManualView.title)
+                .onHover { manualHovered = $0 }
+                .onDisappear { manualHovered = false }
+                .position(WorkbenchPaletteLayout.position(of: .manual, isExpanded: true))
 
                 Button(action: onSelect) {
                     Color.clear.frame(width: tile.width, height: tile.height)
@@ -297,6 +322,7 @@ struct WorkbenchPalette: View {
         return switch slot {
         case .center: centerHovered
         case .themePicker: themePickerHovered || isThemePickerOpen
+        case .manual: manualHovered
         case .desktopPet: petHovered
         default: false
         }
@@ -306,6 +332,7 @@ struct WorkbenchPalette: View {
         guard isExpanded else { return nil }
         return switch slot {
         case .themePicker: isThemePickerOpen ? "chevron.right" : "chevron.left"
+        case .manual: "book.closed"
         case .desktopPet: isPetEnabled ? "eye.slash" : "eye"
         default: nil
         }
@@ -591,6 +618,41 @@ struct WorkbenchActionChrome: View {
         }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
+    }
+}
+
+struct WorkbenchToolCard<Icon: View, Details: View, Action: View>: View {
+    let title: String
+    let summary: String
+    var subtitle: String? = nil
+    @ViewBuilder var icon: () -> Icon
+    @ViewBuilder var details: () -> Details
+    @ViewBuilder var action: () -> Action
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 12) {
+                icon()
+                    .frame(width: WorkbenchIconMetrics.size, height: WorkbenchIconMetrics.size)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title).font(.system(size: 22, weight: .semibold))
+                        .accessibilityAddTraits(.isHeader)
+                    Text(subtitle ?? summary).font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 8)
+                action().fixedSize()
+            }
+            if subtitle != nil {
+                Text(summary).font(.system(size: 13)).foregroundStyle(.secondary)
+            }
+            details()
+        }
+        .padding(20)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .modifier(WorkbenchCardStyle())
     }
 }
 

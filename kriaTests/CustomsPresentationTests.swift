@@ -378,6 +378,25 @@ nonisolated final class CustomsPresentationTests: XCTestCase {
         XCTAssertEqual(edited.request.arguments.first, "--disable")
     }
 
+    func testBatchSchedulePreviewAndExecutionShareValidation() throws {
+        var document = BatchRequestDocument()
+        XCTAssertEqual(document.batchSchedule?.count, 30)
+        document.requestsPerSecondText = " 1000 "
+        document.durationText = "10"
+        XCTAssertEqual(document.batchSchedule?.count, 10_000)
+        document.durationText = "11"
+        XCTAssertNil(document.batchSchedule)
+        document.durationText = "0"
+        XCTAssertNil(document.batchSchedule)
+        document.durationText = "1.5"
+        XCTAssertNil(document.batchSchedule)
+        document.requestsPerSecondText = "1"
+        document.durationText = "3600"
+        XCTAssertEqual(document.batchSchedule?.count, 3600)
+        document.request.setURL("https://example.test:8443/path?private=value")
+        XCTAssertEqual(document.targetAuthority, "example.test:8443")
+    }
+
     @MainActor
     func testBatchExecutionSelectsHistoryImmediatelyAndKeepsManualTabChanges() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("kria-response-tests-\(UUID())")
@@ -393,6 +412,8 @@ nonisolated final class CustomsPresentationTests: XCTestCase {
         XCTAssertTrue(started.isRunning)
         XCTAssertEqual(started.responseTab, .history, "即使批量计划只有一次，也应在启动时立刻切到记录，不等待响应")
         XCTAssertTrue(started.records.isEmpty)
+        XCTAssertEqual(started.plannedRequestCount, 1)
+        XCTAssertEqual(started.finishedRequestCount, 0)
         XCTAssertEqual(model.requests.first { $0.id == otherID }?.responseTab, .body)
         // Cancel before yielding the main actor: no request task can dispatch a network call.
         model.stop(id)
