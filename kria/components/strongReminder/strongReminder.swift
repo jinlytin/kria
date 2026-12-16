@@ -8,7 +8,7 @@ struct StrongReminderFeatureView: View {
     @State private var windowReady = false
 
     var body: some View {
-        WorkbenchToolCard(title: "强力提醒", summary: reminderSummary,
+        WorkbenchToolCard(title: WorkbenchSkill.reminder.title, summary: reminderSummary,
                           subtitle: "事项编辑 · 定时提醒 · 重复计划") {
             StrongReminderIcon()
         } details: {
@@ -222,7 +222,7 @@ private final class StrongReminderWorkbenchReference {
     weak var window: NSWindow?
 }
 
-private struct StrongReminderWindowReader: NSViewRepresentable {
+struct StrongReminderWindowReader: NSViewRepresentable {
     var onWindow: (NSWindow?) -> Void
 
     func makeNSView(context: Context) -> WindowReaderView {

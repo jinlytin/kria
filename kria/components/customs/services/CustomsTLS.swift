@@ -25,7 +25,7 @@ private nonisolated func customsTLSWrite(_ connection: SSLConnectionRef, _ data:
 
 /// SSLContext is serialized, but polling occurs outside the lock: one upload writer and
 /// one response reader can make progress concurrently on the same HTTP/1.1 connection.
-nonisolated final class CustomsTLSTransport: CustomsTransport, @unchecked Sendable {
+nonisolated final class CustomsTLSTransport: CustomsRelayTransport, @unchecked Sendable {
     let socket: CustomsSocket
     private let context: SSLContext
     private let ioLock = NSLock()
@@ -62,9 +62,13 @@ nonisolated final class CustomsTLSTransport: CustomsTransport, @unchecked Sendab
     private func failure(_ status: OSStatus) -> CustomsBackendError {
         let message = SecCopyErrorMessageString(status, nil) as String? ?? "OSStatus \(status)"
         let io = socket.tlsIOFailureDescription.map { "；\($0)" } ?? ""
-        return .message(upstream
-            ? "上游 TLS \(host) 失败: \(message)\(io)。检查源站网络、TLS 兼容性与证书；与客户端信任代理 CA 无关，不会跳过源站证书校验。"
-            : "客户端 TLS \(host) 失败: \(message)\(io)。可能是客户端中止、CA 信任问题或 App 证书绑定；仅凭断开/重置不能确认 CA 未信任。若浏览器成功而某 App 失败，请检查该 App 的证书绑定策略。")
+        if upstream {
+            return .message("上游 TLS \(host) 失败: \(message)\(io)。检查源站网络、TLS 兼容性与证书；与客户端信任代理 CA 无关，不会跳过源站证书校验。")
+        }
+        if status == errSSLPeerUnknownCA {
+            return .message("客户端 TLS \(host) 失败：客户端报告不认识签发证书的 CA（\(message)）。如需解密，请在发起请求的设备上核对证书指纹，并信任海关当前的 CA。")
+        }
+        return .message("客户端 TLS \(host) 失败: \(message)\(io)。可能是客户端中止、CA 信任问题或 App 证书绑定；仅凭断开/重置不能确认 CA 未信任。若浏览器成功而某 App 失败，请检查该 App 的证书绑定策略。")
     }
     private func wait(_ events: Int16, deadline: Date) throws {
         do { try socket.wait(events, deadline: deadline) }
@@ -103,10 +107,11 @@ nonisolated final class CustomsTLSTransport: CustomsTransport, @unchecked Sendab
             return
         }
     }
-    func read(maximum: Int) throws -> Data {
+    func read(maximum: Int) throws -> Data { try read(maximum: maximum, allowsIdle: false) }
+    func read(maximum: Int = 32_768, allowsIdle: Bool) throws -> Data {
         var data = Data(count: maximum)
         var processed = 0
-        let deadline = Date().addingTimeInterval(CustomsSocket.ioTimeout)
+        let deadline = allowsIdle ? Date.distantFuture : Date().addingTimeInterval(CustomsSocket.ioTimeout)
         while true {
             ioLock.lock()
             let status = data.withUnsafeMutableBytes { SSLRead(context, $0.baseAddress!, maximum, &processed) }
@@ -119,6 +124,7 @@ nonisolated final class CustomsTLSTransport: CustomsTransport, @unchecked Sendab
             throw CustomsBackendError.message("TLS 读取没有进展")
         }
     }
+    func finishWriting() { closeGracefully() }
     func closeGracefully() {
         let deadline = Date().addingTimeInterval(0.5)
         repeat {

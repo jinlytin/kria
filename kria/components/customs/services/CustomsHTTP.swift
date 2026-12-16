@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 nonisolated enum CustomsHTTP {
@@ -48,6 +49,8 @@ nonisolated enum CustomsHTTP {
         func tokens(_ name: String) -> [String] {
             values(name).flatMap { $0.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces).lowercased() } }
         }
+        var requestsUpgrade: Bool { !values("upgrade").isEmpty || tokens("connection").contains("upgrade") }
+        var isWebSocketUpgrade: Bool { tokens("upgrade") == ["websocket"] && tokens("connection").contains("upgrade") }
         var headers: [CustomsHeader] { fields.map(\.header) }
         var status: Int? {
             let parts = firstLine.split(separator: " ", maxSplits: 2)
@@ -68,6 +71,45 @@ nonisolated enum CustomsHTTP {
                 if !rewritten.contains(where: { $0.caseInsensitiveCompare(rule.name) == .orderedSame }) { rewritten.append(rule.name) }
             }
             return rewritten
+        }
+    }
+    struct WebSocketHandshake {
+        private let key: String
+
+        init(request: Head, destination: Destination) throws {
+            guard request.isWebSocketUpgrade else { throw CustomsBackendError.message("不支持非 WebSocket 的 HTTP Upgrade") }
+            let keys = request.values("sec-websocket-key")
+            let body = try framing(request)
+            guard destination.method == "GET", destination.version == "HTTP/1.1",
+                  keys.count == 1, let decoded = Data(base64Encoded: keys[0]), decoded.count == 16,
+                  request.values("sec-websocket-version") == ["13"],
+                  request.values("transfer-encoding").isEmpty, request.values("expect").isEmpty,
+                  body == .none || body == .length(0) else {
+                throw CustomsBackendError.message("无效的 WebSocket 请求握手")
+            }
+            key = keys[0]
+        }
+
+        func validateResponse(_ response: Head) throws {
+            // RFC 6455 requires SHA-1 here to check that the 101 belongs to this handshake.
+            let accept = Data(Insecure.SHA1.hash(data: Data((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").utf8))).base64EncodedString()
+            guard response.status == 101, response.firstLine.hasPrefix("HTTP/1.1 "), response.isWebSocketUpgrade,
+                  response.values("sec-websocket-accept") == [accept],
+                  response.values("content-length").isEmpty, response.values("transfer-encoding").isEmpty else {
+                throw CustomsBackendError.message("无效的 WebSocket 101 握手响应")
+            }
+        }
+
+        static func normalize(_ head: inout Head) {
+            let connectionFields = Set(head.tokens("connection"))
+            head.fields.removeAll {
+                let name = $0.name.lowercased()
+                if name == "host" || name.hasPrefix("sec-websocket-") { return false }
+                return connectionFields.contains(name) || name.hasPrefix("proxy-") ||
+                    ["connection", "upgrade", "keep-alive", "te", "trailer"].contains(name)
+            }
+            head.fields.append(.init(name: "Connection", value: "Upgrade", wire: Data("Connection: Upgrade".utf8)))
+            head.fields.append(.init(name: "Upgrade", value: "websocket", wire: Data("Upgrade: websocket".utf8)))
         }
     }
     enum Framing: Equatable { case none, length(Int), chunked, close }
@@ -148,7 +190,8 @@ nonisolated enum CustomsHTTP {
             guard hosts.count == 1 else { throw CustomsBackendError.message("需要唯一 Host header") }
             let parsed = try authority(hosts[0], defaultPort: 443)
             guard parsed.0 == tunnel.0, parsed.1 == tunnel.1 else { throw CustomsBackendError.message("Host 与 CONNECT 目标不一致") }
-            return Destination(host: tunnel.0, port: tunnel.1, target: target, url: "https://\(hosts[0])\(target == "*" ? "/" : target)", method: method, version: version)
+            let scheme = head.isWebSocketUpgrade ? "wss" : "https"
+            return Destination(host: tunnel.0, port: tunnel.1, target: target, url: "\(scheme)://\(hosts[0])\(target == "*" ? "/" : target)", method: method, version: version)
         }
         if target == "*" {
             let hosts = head.values("host")
@@ -156,8 +199,12 @@ nonisolated enum CustomsHTTP {
             let (host, port) = try authority(hosts[0], defaultPort: 80)
             return Destination(host: host, port: port, target: "*", url: "http://\(hosts[0])/", method: method, version: version)
         }
-        guard target.lowercased().hasPrefix("http://") else { throw CustomsBackendError.message("HTTP 代理需要 http:// 绝对 URL；HTTPS 请使用 CONNECT") }
-        let remainder = target.dropFirst(7)
+        let isWebSocketURL = target.lowercased().hasPrefix("ws://")
+        guard target.lowercased().hasPrefix("http://") || isWebSocketURL else {
+            throw CustomsBackendError.message("代理需要 http:// 或 ws:// 绝对 URL；HTTPS / WSS 请使用 CONNECT")
+        }
+        guard !isWebSocketURL || head.isWebSocketUpgrade else { throw CustomsBackendError.message("ws:// 请求必须使用 WebSocket Upgrade") }
+        let remainder = target.dropFirst(isWebSocketURL ? 5 : 7)
         let boundary = remainder.firstIndex(where: { $0 == "/" || $0 == "?" }) ?? remainder.endIndex
         let rawAuthority = String(remainder[..<boundary])
         let (host, port) = try authority(rawAuthority, defaultPort: 80)
@@ -167,7 +214,8 @@ nonisolated enum CustomsHTTP {
         guard hosts.count == 1 else { throw CustomsBackendError.message("需要唯一 Host header") }
         let parsed = try authority(hosts[0], defaultPort: 80)
         guard parsed.0 == host, parsed.1 == port else { throw CustomsBackendError.message("Host 与绝对 URL 不一致，拒绝歧义请求") }
-        return Destination(host: host, port: port, target: origin, url: target, method: method, version: version)
+        let url = head.isWebSocketUpgrade ? "ws://\(remainder)" : target
+        return Destination(host: host, port: port, target: origin, url: url, method: method, version: version)
     }
     static func matches(_ host: String, patterns: [String]) -> Bool {
         patterns.contains { input in

@@ -53,7 +53,7 @@ struct RandomClockCardView: View {
                 .frame(width: WorkbenchIconMetrics.size, height: WorkbenchIconMetrics.size)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
-                Text("随机闹钟").font(.system(size: 22, weight: .semibold))
+                Text(WorkbenchSkill.randomClock.title).font(.system(size: 22, weight: .semibold))
                     .accessibilityAddTraits(.isHeader)
                 Text("随机间隔 · 专注提醒 · 自动关闭")
                     .font(.system(size: 12, weight: .medium))

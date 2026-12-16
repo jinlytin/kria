@@ -40,6 +40,15 @@ nonisolated final class CustomsSocket: @unchecked Sendable {
         if !cancelled { cancelled = true; _ = shutdown(descriptor, SHUT_RDWR) }
     }
     func shutdownWrite() { _ = shutdown(descriptor, SHUT_WR) }
+    func enableKeepalive() {
+        // An idle upgraded connection is valid; probe for dead peers rather than timing out HTTP-style.
+        var enabled: Int32 = 1, idle: Int32 = 120, interval: Int32 = 30, probes: Int32 = 3
+        let size = socklen_t(MemoryLayout<Int32>.size)
+        guard setsockopt(descriptor, SOL_SOCKET, SO_KEEPALIVE, &enabled, size) == 0 else { return }
+        _ = setsockopt(descriptor, IPPROTO_TCP, TCP_KEEPALIVE, &idle, size)
+        _ = setsockopt(descriptor, IPPROTO_TCP, TCP_KEEPINTVL, &interval, size)
+        _ = setsockopt(descriptor, IPPROTO_TCP, TCP_KEEPCNT, &probes, size)
+    }
     var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return cancelled }
     func wait(_ events: Int16, deadline: Date) throws {
         while true {
@@ -55,8 +64,8 @@ nonisolated final class CustomsSocket: @unchecked Sendable {
             }
         }
     }
-    func read(into buffer: UnsafeMutableRawPointer, count: Int) throws -> Int {
-        let deadline = Date().addingTimeInterval(Self.ioTimeout)
+    func read(into buffer: UnsafeMutableRawPointer, count: Int, allowsIdle: Bool = false) throws -> Int {
+        let deadline = allowsIdle ? Date.distantFuture : Date().addingTimeInterval(Self.ioTimeout)
         while true {
             lock.lock()
             if cancelled { lock.unlock(); throw CustomsBackendError.message("连接已取消") }
@@ -133,6 +142,38 @@ nonisolated final class CustomsSocket: @unchecked Sendable {
         if fd >= 0 { return try CustomsSocket(fd) }
         if errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR { return nil }
         throw CustomsBackendError.system("accept")
+    }
+    /// The listener is IPv4. Use the TCP peer, never a client-supplied HTTP header.
+    var hasRemoteIPv4Peer: Bool {
+        var peer = sockaddr_in()
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let result = withUnsafeMutablePointer(to: &peer) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getpeername(descriptor, $0, &length) }
+        }
+        guard result == 0, Int32(peer.sin_family) == AF_INET else { return false }
+        return Self.isRemoteIPv4(peer.sin_addr.s_addr, localAddresses: Self.interfaceIPv4Addresses)
+    }
+
+    static func isRemoteIPv4(_ source: in_addr_t, localAddresses: () -> Set<in_addr_t>?) -> Bool {
+        guard source != INADDR_ANY, UInt32(bigEndian: source) >> 24 != 127,
+              let localAddresses = localAddresses() else { return false }
+        return !localAddresses.contains(source)
+    }
+
+    private static func interfaceIPv4Addresses() -> Set<in_addr_t>? {
+        // A process on this Mac can also connect using a local interface address.
+        // Read the current addresses so network changes while listening are respected.
+        var interfaces: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&interfaces) == 0, let first = interfaces else { return nil }
+        defer { freeifaddrs(first) }
+        var addresses: Set<in_addr_t> = []
+        var cursor: UnsafeMutablePointer<ifaddrs>? = first
+        while let entry = cursor {
+            defer { cursor = entry.pointee.ifa_next }
+            guard let address = entry.pointee.ifa_addr, Int32(address.pointee.sa_family) == AF_INET else { continue }
+            addresses.insert(UnsafeRawPointer(address).assumingMemoryBound(to: sockaddr_in.self).pointee.sin_addr.s_addr)
+        }
+        return addresses
     }
     var localPort: UInt16 {
         var address = sockaddr_in(); var length = socklen_t(MemoryLayout.size(ofValue: address))
@@ -478,12 +519,20 @@ nonisolated protocol CustomsTransport: AnyObject, Sendable {
     func write(_ data: Data) throws
 }
 
-nonisolated final class CustomsPlainTransport: CustomsTransport, @unchecked Sendable {
+nonisolated protocol CustomsRelayTransport: CustomsTransport {
+    var socket: CustomsSocket { get }
+    func read(maximum: Int, allowsIdle: Bool) throws -> Data
+    func finishWriting()
+}
+
+nonisolated final class CustomsPlainTransport: CustomsRelayTransport, @unchecked Sendable {
     let socket: CustomsSocket
     init(_ socket: CustomsSocket) { self.socket = socket }
-    func read(maximum: Int = 32_768) throws -> Data {
+    func finishWriting() { socket.shutdownWrite() }
+    func read(maximum: Int = 32_768) throws -> Data { try read(maximum: maximum, allowsIdle: false) }
+    func read(maximum: Int = 32_768, allowsIdle: Bool) throws -> Data {
         var data = Data(count: maximum)
-        let count = try data.withUnsafeMutableBytes { try socket.read(into: $0.baseAddress!, count: maximum) }
+        let count = try data.withUnsafeMutableBytes { try socket.read(into: $0.baseAddress!, count: maximum, allowsIdle: allowsIdle) }
         data.count = count; return data
     }
     func write(_ data: Data) throws {

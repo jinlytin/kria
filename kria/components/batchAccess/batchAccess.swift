@@ -3,7 +3,7 @@ import SwiftUI
 
 struct BatchAccessFeatureView: View {
     var body: some View {
-        WorkbenchToolCard(title: "批量访问", summary: "导入 cURL，编辑 URL、参数和 Body，实时同步请求并查看单次或批量响应。",
+        WorkbenchToolCard(title: WorkbenchSkill.batchAccess.title, summary: "导入 cURL，编辑 URL、参数和 Body，实时同步请求并查看单次或批量响应。",
                           subtitle: "请求管理 · 双向编辑 · 批量执行") {
             BatchAccessWorkbenchIcon()
         } details: {

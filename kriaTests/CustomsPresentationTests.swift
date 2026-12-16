@@ -658,6 +658,7 @@ nonisolated final class CustomsPresentationViewModelTests: XCTestCase {
     private struct StoredSettings: Decodable {
         let port: String
         let listenOnLAN: Bool
+        let allowLocalProxy: Bool
         let decryptHTTPS: Bool
         let sslHosts: String
         let rewriteEnabled: Bool
@@ -682,8 +683,9 @@ nonisolated final class CustomsPresentationViewModelTests: XCTestCase {
             XCTAssertTrue(rule.isEnabled)
             XCTAssertNil(model.validateRules())
             XCTAssertTrue(model.listenOnLAN)
-            XCTAssertTrue(model.decryptHTTPS)
-            XCTAssertEqual(model.sslHostsText, "*")
+            XCTAssertFalse(model.allowLocalProxy)
+            XCTAssertFalse(model.decryptHTTPS)
+            XCTAssertTrue(model.sslHostsText.isEmpty)
             XCTAssertFalse(model.isRunning)
             XCTAssertFalse(model.isStarting)
             XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
@@ -740,13 +742,14 @@ nonisolated final class CustomsPresentationViewModelTests: XCTestCase {
             let settings = try JSONDecoder().decode(StoredSettings.self, from: data)
             XCTAssertEqual(settings.port, "9999")
             XCTAssertTrue(settings.listenOnLAN)
+            XCTAssertFalse(settings.allowLocalProxy)
             XCTAssertTrue(settings.decryptHTTPS)
             XCTAssertEqual(settings.sslHosts, "*.example.test")
             XCTAssertFalse(settings.rewriteEnabled)
             XCTAssertEqual(settings.headerRules.map(\.name), ["swimlane", "X-Test"])
             XCTAssertEqual(settings.headerRules.map(\.value), ["", "saved"])
             let json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
-            XCTAssertEqual(Set(json.keys), Set(["port", "listenOnLAN", "decryptHTTPS", "sslHosts", "rewriteEnabled", "headerRules"]))
+            XCTAssertEqual(Set(json.keys), Set(["port", "listenOnLAN", "allowLocalProxy", "decryptHTTPS", "sslHosts", "rewriteEnabled", "headerRules"]))
             XCTAssertNil(json["transactions"])
             XCTAssertNil(json["selectedID"])
             let restored = CustomsViewModel(storageURL: url)
@@ -755,12 +758,14 @@ nonisolated final class CustomsPresentationViewModelTests: XCTestCase {
         }
     }
 
-    func testLoadingPersistedLANAndHTTPSPreservesEnabledDefaults() async throws {
+    func testLoadingPersistedLANAndExplicitHTTPSDecryptionPreservesSelection() async throws {
         let url = temporaryStorageURL()
         defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
         try await MainActor.run {
             let model = CustomsViewModel(storageURL: url)
             model.listenOnLAN = true
+            model.decryptHTTPS = true
+            model.sslHostsText = "*" // Older saved wildcard choices must not be overwritten on upgrade.
             model.portText = "9999"
             model.headerRules[0].value = "test-lane"
             model.saveRules()
@@ -771,9 +776,62 @@ nonisolated final class CustomsPresentationViewModelTests: XCTestCase {
             let restored = CustomsViewModel(storageURL: url)
             XCTAssertTrue(restored.listenOnLAN)
             XCTAssertTrue(restored.decryptHTTPS)
+            XCTAssertEqual(restored.sslHostsText, "*")
             XCTAssertEqual(restored.portText, "9999")
             XCTAssertEqual(restored.headerRules.first?.value, "test-lane")
         }
+    }
+
+    @MainActor
+    func testLocalProxyOptInSurvivesReloadAndLegacySettingsDefaultToOff() throws {
+        let url = temporaryStorageURL()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let model = CustomsViewModel(storageURL: url)
+        model.portText = "9999"
+        model.allowLocalProxy = true
+        model.listenOnLAN = false
+        model.headerRules[0].value = "keep-this-rule"
+        model.saveRules()
+        let restored = CustomsViewModel(storageURL: url)
+        XCTAssertTrue(restored.allowLocalProxy)
+        XCTAssertFalse(restored.listenOnLAN)
+
+        let data = try Data(contentsOf: url)
+        var legacy = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        legacy.removeValue(forKey: "allowLocalProxy")
+        try JSONSerialization.data(withJSONObject: legacy).write(to: url)
+        let migrated = CustomsViewModel(storageURL: url)
+        XCTAssertFalse(migrated.allowLocalProxy)
+        XCTAssertFalse(migrated.listenOnLAN)
+        XCTAssertEqual(migrated.portText, "9999")
+        XCTAssertEqual(migrated.headerRules.first?.value, "keep-this-rule")
+        XCTAssertNil(migrated.message)
+    }
+
+    @MainActor
+    func testSystemProxyWarningAndShutdownProtectionRemainWithLocalProxyOff() async throws {
+        let url = temporaryStorageURL()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        func reservePort() throws -> UInt16 { try CustomsSocket.listen(port: 0, lan: true).localPort }
+        let port = try reservePort()
+        let model = CustomsViewModel(storageURL: url, systemProxySettings: {
+            ["HTTPEnable": 1, "HTTPProxy": "127.0.0.1", "HTTPPort": Int(port)]
+        })
+        defer { model.shutdown() }
+        model.portText = String(port)
+        model.decryptHTTPS = false
+        XCTAssertFalse(model.allowLocalProxy)
+        model.toggleProxy()
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(5))
+        while model.isStarting && clock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(model.isRunning, model.message ?? "代理未启动")
+        XCTAssertEqual(model.systemProxyMatch?.port, port)
+        XCTAssertFalse(model.requestShutdown { _ in false })
+        XCTAssertTrue(model.isRunning)
+        XCTAssertTrue(model.requestShutdown { _ in true })
+        XCTAssertFalse(model.isRunning)
+        XCTAssertEqual(model.systemProxyMatch?.port, port)
     }
 
     func testLoadingExplicitLANAndHTTPSChoicesDoesNotOverwriteUserSettings() async {
@@ -1396,7 +1454,7 @@ nonisolated final class CustomsRequestTreeTests: XCTestCase {
         XCTAssertNil(model.message)
         let data = try Data(contentsOf: url)
         let json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
-        XCTAssertEqual(Set(json.keys), Set(["port", "listenOnLAN", "decryptHTTPS", "sslHosts", "rewriteEnabled", "headerRules"]))
+        XCTAssertEqual(Set(json.keys), Set(["port", "listenOnLAN", "allowLocalProxy", "decryptHTTPS", "sslHosts", "rewriteEnabled", "headerRules"]))
         for key in ["treeSearchText", "searchText", "selectedHost", "selectedPath", "selectedID", "transactions"] {
             XCTAssertNil(json[key], "Transient field must not be persisted: \(key)")
         }
@@ -2556,6 +2614,9 @@ nonisolated final class CustomConnectPresentationTests: XCTestCase {
         XCTAssertTrue(notice.contains("可能"))
         XCTAssertTrue(notice.contains("证书绑定"))
         XCTAssertTrue(notice.contains("不能仅凭连接重置认定 CA 未信任"))
+        XCTAssertTrue(transaction.canRetryWithoutHTTPSDecryption)
+        XCTAssertTrue(notice.contains("关闭「解密 HTTPS」"))
+        XCTAssertTrue(notice.contains("透传不需要海关 CA"))
         XCTAssertTrue(notice.contains("不代表 HTTPS 请求成功"))
         XCTAssertFalse(notice.contains("请点击「查看解密后的请求」"))
         XCTAssertFalse(transaction.canCopyCurl)
@@ -2571,6 +2632,12 @@ nonisolated final class CustomConnectPresentationTests: XCTestCase {
         XCTAssertTrue(transaction.connectNotice.contains(error))
         XCTAssertTrue(transaction.connectNotice.contains("与 iPhone 是否信任代理 CA 无关"))
         XCTAssertTrue(transaction.connectNotice.contains("源站证书"))
+    }
+
+    func testTCPFailureDoesNotSuggestChangingHTTPSDecryption() {
+        let transaction = connect(policy: .decrypting, phase: .connecting, error: "TCP timeout")
+        XCTAssertFalse(transaction.canRetryWithoutHTTPSDecryption)
+        XCTAssertFalse(transaction.connectNotice.contains("关闭「解密 HTTPS」"))
     }
 
     func testClientRequestFailureAcknowledgesBothTLSHandshakesCompleted() {

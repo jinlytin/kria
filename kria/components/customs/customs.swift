@@ -3,7 +3,7 @@ import SwiftUI
 
 struct CustomsFeatureView: View {
     var body: some View {
-        WorkbenchToolCard(title: "抓包代理", summary: "查看设备的请求与响应，检查请求头改写。",
+        WorkbenchToolCard(title: WorkbenchSkill.customs.title, summary: "查看设备的请求与响应，检查请求头改写。",
                           subtitle: "网络代理 · 实时抓包 · Header 改写") {
             CustomsWorkbenchIcon()
         } details: {
@@ -96,11 +96,32 @@ enum CustomsWindowLauncher {
         self.delegate = delegate; self.window = window; self.viewModel = model
         window.makeKeyAndOrderFront(nil); NSApplication.shared.activate(ignoringOtherApps: true)
     }
+    static func requestQuit() -> Bool {
+        viewModel?.requestShutdown { CustomsProxyDisconnectAlert.confirm($0, quitting: true) } ?? true
+    }
+
     static func shutdown() { viewModel?.shutdown() }
 }
 
 @MainActor
+enum CustomsProxyDisconnectAlert {
+    static let recovery = "请先到「系统设置 → 网络 → 当前网络 → 详细信息 → 代理」，关闭为海关开启的代理或恢复原配置。手机等设备也要恢复原来的 Wi-Fi 代理配置。"
+
+    static func confirm(_ match: CustomsSystemProxyMatch, quitting: Bool = false) -> Bool {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = quitting ? "退出海关可能导致无法联网" : "停止代理可能导致无法联网"
+        alert.informativeText = "macOS 的 \(match.protocols) 代理仍指向本机的 \(match.port) 端口。\(recovery) 海关不会修改系统设置。"
+        alert.addButton(withTitle: "保持代理运行")
+        let force = alert.addButton(withTitle: quitting ? "仍然退出" : "仍然停止")
+        force.keyEquivalent = ""
+        return alert.runModal() == .alertSecondButtonReturn
+    }
+}
+
+@MainActor
 private final class CustomsWindowDelegate: NSObject, NSWindowDelegate {
+    func windowShouldClose(_ sender: NSWindow) -> Bool { CustomsWindowLauncher.requestQuit() }
     func windowWillClose(_ notification: Notification) { NSApplication.shared.terminate(nil) }
 }
 
@@ -116,7 +137,7 @@ final class CustomsApplicationDelegate: NSObject, NSApplicationDelegate {
         CustomsWindowLauncher.showLocalWindow(); return true
     }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        CustomsWindowLauncher.shutdown(); return .terminateNow
+        CustomsWindowLauncher.requestQuit() ? .terminateNow : .terminateCancel
     }
     func applicationWillTerminate(_ notification: Notification) { CustomsWindowLauncher.shutdown() }
     private func installMenu() {

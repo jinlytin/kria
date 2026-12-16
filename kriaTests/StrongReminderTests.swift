@@ -379,7 +379,7 @@ final class StrongReminderTests: XCTestCase {
     }
 
     @MainActor
-    func testDesktopPetUsesHalfAreaIndependentWindowWithoutTrackingWorkbench() throws {
+    func testDesktopPetUsesSmallerIndependentWindowWithoutTrackingWorkbench() throws {
         _ = NSApplication.shared
         let controller = DynamicThemeWindowController()
         let parent = NSWindow(contentRect: NSRect(x: 50, y: 50, width: 920, height: 720),
@@ -399,16 +399,17 @@ final class StrongReminderTests: XCTestCase {
         XCTAssertFalse(theme.hasShadow)
         XCTAssertFalse(theme.ignoresMouseEvents)
         XCTAssertNil(theme.parent, "桌宠始终是独立窗口")
-        let scale = DynamicThemeWindowController.footprintScale
-        let oldWidth = min(440, max(360, (parent.screen?.visibleFrame.width ?? 1360) - 920))
-        XCTAssertEqual(theme.frame.width, (oldWidth * scale).rounded(), accuracy: 0.5)
-        XCTAssertEqual(theme.frame.width * theme.frame.height / (oldWidth * parent.frame.height), 0.5,
-                       accuracy: 0.002, "窗口点对齐后仍应约为原占用面积的一半")
-        XCTAssertEqual(theme.frame.height, (parent.frame.height * scale).rounded(), accuracy: 0.5)
+        let previousScale: CGFloat = sqrt(0.5)
+        let baseWidth = min(440, max(360, (parent.screen?.visibleFrame.width ?? 1360) - 920))
+        let previousWidth = (baseWidth * previousScale).rounded()
+        let previousHeight = (parent.frame.height * previousScale).rounded()
+        XCTAssertEqual(theme.frame.width, previousWidth * 2 / 3, accuracy: 1)
+        XCTAssertEqual(theme.frame.height, previousHeight * 2 / 3, accuracy: 1)
         XCTAssertEqual(theme.frame.minY, parent.frame.minY)
         XCTAssertTrue(try XCTUnwrap(controller.player).isMuted)
         let view = try XCTUnwrap(theme.contentView as? DynamicThemePlayerView)
         XCTAssertFalse(view.isOpaque)
+        XCTAssertEqual(view.contentScale, previousScale * 2 / 3, accuracy: 0.0001)
         XCTAssertEqual(view.accessibilityRole(), .button)
         XCTAssertEqual(view.accessibilityLabel(), "桌宠")
         XCTAssertTrue(view.acceptsFirstMouse(for: nil))

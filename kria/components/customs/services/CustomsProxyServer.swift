@@ -28,6 +28,9 @@ nonisolated final class CustomsProxyServer: @unchecked Sendable {
     func start(configuration: CustomsProxyConfiguration) throws {
         lock.lock(); defer { lock.unlock() }
         guard listener == nil else { throw CustomsBackendError.message("代理已经启动") }
+        guard configuration.allowLocalProxy || configuration.listenOnLAN else {
+            throw CustomsBackendError.message("请在代理设置中至少允许本机或局域网设备连接，再启动代理。")
+        }
         let socket = try CustomsSocket.listen(port: configuration.port, lan: configuration.listenOnLAN)
         CustomsSocket.refreshDNSCache()
         listener = socket; generation = UUID()
@@ -83,6 +86,9 @@ nonisolated final class CustomsProxyServer: @unchecked Sendable {
                 do { try socket.wait(Int16(POLLIN), deadline: Date().addingTimeInterval(1)) }
                 catch { if !isActive(token) { return }; continue }
                 guard let client = try socket.acceptClient() else { continue }
+                guard configuration.allowLocalProxy || client.hasRemoteIPv4Peer else {
+                    client.cancel(); continue
+                }
                 let session = Session(client: client)
                 lock.lock()
                 let admitted = generation == token && listener != nil && sessions.count < Self.maximumConnections
@@ -125,7 +131,7 @@ nonisolated final class CustomsProxyServer: @unchecked Sendable {
     }
     private func serve(_ session: Session, configuration: CustomsProxyConfiguration, proxyPort: UInt16) {
         let plain = CustomsPlainTransport(session.client)
-        var client: any CustomsTransport = plain
+        var client: any CustomsRelayTransport = plain
         var reader = CustomsHTTPReader(plain)
         var transaction: TransactionState?
         var recordEnabled = false
@@ -140,14 +146,15 @@ nonisolated final class CustomsProxyServer: @unchecked Sendable {
             var head = try reader.head()
             var destination = try CustomsHTTP.destination(head)
             recordEnabled = policy().2
-            let initialUpgrade = !head.values("upgrade").isEmpty || head.tokens("connection").contains("upgrade")
             var initial = CustomsTransaction(method: destination.method, url: destination.url)
             initial.originalRequestHeaders = head.headers; initial.requestHeaders = head.headers
             initial.requestTarget = destination.target
-            initial.isTunnel = destination.method == "CONNECT" || initialUpgrade
+            initial.isTunnel = destination.method == "CONNECT"
             if destination.method == "CONNECT" {
-                initial.httpsHandling = !configuration.decryptHTTPS ? .disabled :
-                    (CustomsHTTP.matches(destination.host, patterns: configuration.sslHosts) ? .decrypting : .hostExcluded)
+                if !configuration.decryptHTTPS { initial.httpsHandling = .disabled }
+                else if !CustomsHTTP.matches(destination.host, patterns: configuration.sslHosts) { initial.httpsHandling = .hostExcluded }
+                // Some HTTP proxy clients send CONNECT even for plain ws:// on port 80.
+                else { initial.httpsHandling = destination.port == 80 ? .cleartextPort : .decrypting }
             }
             let state = TransactionState(initial); transaction = state
             if destination.method != "CONNECT" {
@@ -156,9 +163,11 @@ nonisolated final class CustomsProxyServer: @unchecked Sendable {
             }
             record(state, enabled: recordEnabled)
             let recordEnabledForConnect = recordEnabled
-            var upstream: any CustomsTransport
+            var upstream: any CustomsRelayTransport
+            var webSocket: CustomsHTTP.WebSocketHandshake?
             if destination.method == "CONNECT" {
-                guard try CustomsHTTP.framing(head) == .none || CustomsHTTP.framing(head) == .length(0) else {
+                let framing = try CustomsHTTP.framing(head)
+                guard framing == .none || framing == .length(0) else {
                     throw CustomsBackendError.message("CONNECT 不允许 request body")
                 }
                 let remote = try connect(destination, session: session, proxyPort: proxyPort, state: state, enabled: recordEnabled)
@@ -190,7 +199,6 @@ nonisolated final class CustomsProxyServer: @unchecked Sendable {
                     request.requestTarget = destination.target
                     request.httpsHandling = .decrypting
                     request.relatedTransactionID = recordEnabledForConnect ? initial.id : nil
-                    request.isTunnel = !head.values("upgrade").isEmpty || head.tokens("connection").contains("upgrade")
                     // Finish the CONNECT ID exactly once before handing state to HTTP.
                     state.mutate {
                         $0.relatedTransactionID = recordEnabled ? request.id : nil
@@ -212,27 +220,30 @@ nonisolated final class CustomsProxyServer: @unchecked Sendable {
                     let remoteTransport = CustomsPlainTransport(remote)
                     try remoteTransport.write(reader.takeBuffered())
                     phase(.tunnel, state: state, enabled: recordEnabled)
-                    try tunnel(plain, remoteTransport, session: session)
+                    try relay(plain, remoteTransport, session: session)
                     state.mutate { $0.finishTiming() }; record(state, enabled: recordEnabled)
                     return
                 }
+                if head.requestsUpgrade { webSocket = try .init(request: head, destination: destination) }
             } else {
+                if head.requestsUpgrade { webSocket = try .init(request: head, destination: destination) }
                 let remote = try connect(destination, session: session, proxyPort: proxyPort, state: state, enabled: recordEnabled)
                 upstream = CustomsPlainTransport(remote)
-            }
-            guard head.values("upgrade").isEmpty && !head.tokens("connection").contains("upgrade") else {
-                state.mutate { $0.isTunnel = true; $0.rewrittenHeaders = [] }
-                throw CustomsBackendError.message("不支持 WebSocket/HTTP Upgrade；不会改写此连接。请使用不解密的 CONNECT 隧道。")
             }
             let requestFraming = try CustomsHTTP.framing(head)
             let expectations = head.tokens("expect")
             guard expectations.isEmpty || expectations == ["100-continue"] else { throw CustomsBackendError.message("不支持此 Expect header") }
             let (rules, enabled, _) = policy()
-            let rewritten = head.rewrite(rules: rules, enabled: enabled)
+            // Handshake negotiation fields belong to the WebSocket endpoints.
+            let applicableRules = webSocket == nil ? rules : rules.filter { !$0.name.lowercased().hasPrefix("sec-websocket-") }
+            let rewritten = head.rewrite(rules: applicableRules, enabled: enabled)
             head.firstLine = "\(destination.method) \(destination.target) \(destination.version)"
-            // Only hop-by-hop proxy credentials/connection disposition are normalized.
-            head.fields.removeAll { ["proxy-authorization", "proxy-connection", "connection", "expect"].contains($0.name.lowercased()) }
-            head.fields.append(.init(name: "Connection", value: "close", wire: Data("Connection: close".utf8)))
+            if webSocket != nil {
+                CustomsHTTP.WebSocketHandshake.normalize(&head)
+            } else {
+                head.fields.removeAll { ["proxy-authorization", "proxy-connection", "connection", "expect"].contains($0.name.lowercased()) }
+                head.fields.append(.init(name: "Connection", value: "close", wire: Data("Connection: close".utf8)))
+            }
             state.mutate { $0.requestHeaders = head.headers; $0.rewrittenHeaders = rewritten }
             record(state, enabled: recordEnabled)
             // Own Expect handling locally: an origin may wait for the entire body
@@ -275,8 +286,26 @@ nonisolated final class CustomsProxyServer: @unchecked Sendable {
                 let candidate = try responseReader.head()
                 guard let status = candidate.status else { throw CustomsBackendError.message("非法响应状态行") }
                 if status >= 200 { try state.markFinalResponse(); response = candidate; break }
+                if status == 101 {
+                    guard let webSocket else { throw CustomsBackendError.message("不支持未请求的 HTTP Upgrade") }
+                    try webSocket.validateResponse(candidate)
+                    var switching = candidate
+                    CustomsHTTP.WebSocketHandshake.normalize(&switching)
+                    state.mutate {
+                        $0.statusCode = 101; $0.responseHeaders = switching.headers; $0.isWebSocket = true
+                        $0.advance(to: .webSocket)
+                    }
+                    record(state, enabled: recordEnabled)
+                    responseStarted = true
+                    try client.write(switching.wire)
+                    try relay(client, upstream, session: session,
+                              clientBuffered: reader.takeBuffered(), remoteBuffered: responseReader.takeBuffered())
+                    state.finish()
+                    record(state, enabled: recordEnabled)
+                    return
+                }
                 interimCount += 1
-                guard status != 101, interimCount <= 32 else { throw CustomsBackendError.message("不支持 Upgrade 或过多 interim responses") }
+                guard interimCount <= 32 else { throw CustomsBackendError.message("不支持过多 interim responses") }
                 _ = try CustomsHTTP.framing(candidate, responseTo: destination.method)
                 if status != 100 || !sentContinue { try client.write(candidate.wire) }
             }
@@ -352,34 +381,70 @@ nonisolated final class CustomsProxyServer: @unchecked Sendable {
             }
         }
     }
-    private func tunnel(_ client: CustomsPlainTransport, _ remote: CustomsPlainTransport, session: Session) throws {
+    private func relay(_ client: any CustomsRelayTransport, _ remote: any CustomsRelayTransport,
+                       session: Session, clientBuffered: Data = Data(), remoteBuffered: Data = Data()) throws {
+        client.socket.enableKeepalive()
+        remote.socket.enableKeepalive()
         let group = DispatchGroup()
         let result = TunnelResult()
-        for (source, destination, sourceName, destinationName) in [
-            (client, remote, "客户端", "上游"), (remote, client, "上游", "客户端")
+        for (source, destination, buffered, sourceName, destinationName) in [
+            (client, remote, clientBuffered, "客户端", "上游"), (remote, client, remoteBuffered, "上游", "客户端")
         ] {
             group.enter()
-            DispatchQueue.global(qos: .utility).async {
+            DispatchQueue.global(qos: .userInitiated).async {
                 defer { group.leave() }
                 do {
+                    if !buffered.isEmpty { try destination.write(buffered) }
                     while true {
                         let data: Data
-                        do { data = try source.read() }
+                        do { data = try source.read(maximum: 32_768, allowsIdle: true) }
                         catch { throw CustomsBackendError.message("读取\(sourceName)失败：\(error.localizedDescription)") }
-                        if data.isEmpty { destination.socket.shutdownWrite(); break }
+                        if data.isEmpty {
+                            if destination is CustomsTLSTransport {
+                                if result.end(nil) {
+                                    destination.finishWriting()
+                                    session.cancel()
+                                }
+                            } else {
+                                destination.finishWriting()
+                                if result.beginDrain() {
+                                    // Bound a half-closed connection without limiting healthy idle connections.
+                                    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + CustomsSocket.ioTimeout) { [weak result, weak session] in
+                                        let timeout = CustomsBackendError.message("隧道半关闭后等待对端结束超时")
+                                        if result?.end(timeout) == true { session?.cancel() }
+                                    }
+                                }
+                            }
+                            break
+                        }
                         do { try destination.write(data) }
                         catch { throw CustomsBackendError.message("写入\(destinationName)失败：\(error.localizedDescription)") }
                     }
-                } catch { result.set(error); session.cancel() }
+                } catch { if result.end(error) { session.cancel() } }
             }
         }
         group.wait()
+        _ = result.end(nil)
         if let error = result.error { throw error }
     }
     private final class TunnelResult: @unchecked Sendable {
-        let lock = NSLock(); private var stored: Error?
+        private let lock = NSLock()
+        private var ended = false, draining = false
+        private var stored: Error?
         var error: Error? { lock.lock(); defer { lock.unlock() }; return stored }
-        func set(_ error: Error) { lock.lock(); if stored == nil { stored = error }; lock.unlock() }
+        func beginDrain() -> Bool {
+            lock.lock(); defer { lock.unlock() }
+            guard !draining else { return false }
+            draining = true
+            return true
+        }
+        func end(_ error: Error?) -> Bool {
+            lock.lock(); defer { lock.unlock() }
+            guard !ended else { return false }
+            ended = true
+            stored = error
+            return true
+        }
     }
     private final class Session: @unchecked Sendable {
         let id = UUID(); let client: CustomsSocket

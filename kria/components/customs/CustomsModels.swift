@@ -1,4 +1,5 @@
 import Foundation
+import SystemConfiguration
 
 struct CustomsHeaderRule: Identifiable, Codable, Sendable {
     var id = UUID()
@@ -10,10 +11,39 @@ struct CustomsHeaderRule: Identifiable, Codable, Sendable {
 struct CustomsProxyConfiguration: Sendable {
     var port: UInt16
     var listenOnLAN: Bool
+    var allowLocalProxy = false
     var decryptHTTPS: Bool
     var sslHosts: [String]
     var rewriteEnabled: Bool
     var headerRules: [CustomsHeaderRule]
+}
+
+nonisolated struct CustomsSystemProxyMatch: Equatable, Sendable {
+    enum Kind: String, Sendable { case http = "HTTP", https = "HTTPS" }
+
+    let port: UInt16
+    let kinds: [Kind]
+
+    var protocols: String { kinds.map(\.rawValue).joined(separator: " / ") }
+
+    static func currentSettings() -> [String: Any] {
+        SCDynamicStoreCopyProxies(nil) as? [String: Any] ?? [:]
+    }
+
+    static func detect(in settings: [String: Any], port: UInt16, localAddresses: [String] = []) -> Self? {
+        let kinds: [Kind] = [(Kind.http, kSCPropNetProxiesHTTPEnable, kSCPropNetProxiesHTTPProxy, kSCPropNetProxiesHTTPPort),
+                             (.https, kSCPropNetProxiesHTTPSEnable, kSCPropNetProxiesHTTPSProxy, kSCPropNetProxiesHTTPSPort)]
+            .compactMap { kind, enableKey, hostKey, portKey in
+                guard (settings[enableKey as String] as? NSNumber)?.intValue == 1,
+                      (settings[portKey as String] as? NSNumber)?.intValue == Int(port),
+                      let host = (settings[hostKey as String] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                      host == "localhost" || host == "localhost." || host == "127.0.0.1" || localAddresses.contains(host) else {
+                    return nil
+                }
+                return kind
+            }
+        return kinds.isEmpty ? nil : .init(port: port, kinds: kinds)
+    }
 }
 
 struct CustomsHeader: Identifiable, Sendable, Equatable {
@@ -29,7 +59,7 @@ struct CustomsHeader: Identifiable, Sendable, Equatable {
 
 enum CustomsRequestPhase: String, Sendable {
     case captured, dns, connecting, certificate, upstreamTLS, clientTLS, clientRequest
-    case sendingRequest, waitingResponse, receivingResponse, tunnel, completed
+    case sendingRequest, waitingResponse, receivingResponse, tunnel, webSocket, completed
 
     var title: String {
         switch self {
@@ -43,7 +73,8 @@ enum CustomsRequestPhase: String, Sendable {
         case .sendingRequest: return "转发请求/上传正文"
         case .waitingResponse: return "等待源站响应"
         case .receivingResponse: return "接收响应正文"
-        case .tunnel: return "转发加密隧道"
+        case .tunnel: return "转发 CONNECT 隧道"
+        case .webSocket: return "转发 WebSocket"
         case .completed: return "已完成"
         }
     }
@@ -60,7 +91,8 @@ enum CustomsRequestPhase: String, Sendable {
         case .sendingRequest: return "请求头已解析，正在转发请求或等待客户端继续上传正文。"
         case .waitingResponse: return "请求已转发，正在等待源站响应头；等待的是网络/源站，不是本地解析。"
         case .receivingResponse: return "源站响应头已解析，正在接收并转发正文；已捕获部分可预览。"
-        case .tunnel: return "仅转发加密数据；此 CONNECT 记录不含内部 HTTP 明文。"
+        case .tunnel: return "仅转发隧道字节；此 CONNECT 记录不含内部 HTTP 内容。"
+        case .webSocket: return "已完成 HTTP 101 握手，正在双向转发消息帧；帧内容不录制。"
         case .completed: return "网络转发已完成；正文解压和 JSON 格式化只用于后台展示。"
         }
     }
@@ -74,12 +106,13 @@ struct CustomsPhaseTiming: Sendable {
 }
 
 enum CustomsHTTPSHandling: Sendable {
-    case disabled, hostExcluded, decrypting
+    case disabled, hostExcluded, cleartextPort, decrypting
 
     var title: String {
         switch self {
         case .disabled: return "未解密：启动代理时关闭了 HTTPS 解密"
         case .hostExcluded: return "未解密：目标域名不在 SSL 解密范围"
+        case .cleartextPort: return "未解密：80 端口的 CONNECT 仅透传"
         case .decrypting: return "已启用 HTTPS 解密（MITM）"
         }
     }
@@ -106,6 +139,7 @@ struct CustomsTransaction: Identifiable, Sendable {
     var statusCode: Int?
     var error: String?
     var isTunnel = false
+    var isWebSocket = false
     /// The policy in effect for this CONNECT, not the current settings in the UI.
     var httpsHandling: CustomsHTTPSHandling?
     /// CONNECT points to its decrypted HTTP record; that HTTP record points back.
@@ -138,7 +172,13 @@ struct CustomsTransaction: Identifiable, Sendable {
         if error == nil { phase = .completed }
         finishedAt = time
     }
+    var canRetryWithoutHTTPSDecryption: Bool {
+        method == "CONNECT" && error != nil && httpsHandling == .decrypting &&
+            [.certificate, .upstreamTLS, .clientTLS, .clientRequest].contains(phase)
+    }
+
     var connectNotice: String {
+        if isWebSocket { return "WebSocket 握手已建立（101）；消息帧原样转发，不录制为 HTTP 正文。" }
         guard method == "CONNECT" else {
             return "此连接不是普通 HTTP 正文记录；不支持的 Upgrade 连接不会被当作 CONNECT 解密成功。"
         }
@@ -154,13 +194,16 @@ struct CustomsTransaction: Identifiable, Sendable {
             case .clientRequest:
                 guidance = "两端 TLS 握手已完成，但未拿到可解析的客户端 HTTP 请求；客户端可能中止或发送了不支持的协议。"
             case .tunnel:
-                guidance = "未解密的加密流量转发已中断；查看错误中的读取/写入端点。这不是正文解析失败。"
+                guidance = "CONNECT 隧道转发已中断；查看错误中的读取/写入端点。这不是正文解析失败。"
             case .certificate:
                 guidance = "代理准备域名证书时失败，尚未完成解密握手。"
             default:
                 guidance = "连接在拿到可解析的 HTTP 请求前失败；先处理此错误，不要把空白正文当成源站空响应。"
             }
-            return "\(policy)\n失败阶段：\(stage)\n错误：\(error)\n\(guidance)\nCONNECT 的 200（如果已发送）只代表接受隧道，不代表 HTTPS 请求成功。"
+            let recovery = canRetryWithoutHTTPSDecryption
+                ? "\n如果只需访问 HTTPS/WSS，停止代理，在代理设置中关闭「解密 HTTPS」，或将当前域名移出 SSL 解密范围，再启动代理重试。透传不需要海关 CA，也不会记录加密内容。"
+                : ""
+            return "\(policy)\n失败阶段：\(stage)\n错误：\(error)\n\(guidance)\(recovery)\nCONNECT 的 200（如果已发送）只代表接受隧道，不代表 HTTPS 请求成功。"
         }
         if httpsHandling == .decrypting {
             if relatedTransactionID != nil {
@@ -171,6 +214,9 @@ struct CustomsTransaction: Identifiable, Sendable {
             }
             return "\(policy)\n当前阶段：\(phase.title)。真实 HTTP 请求尚未生成独立记录；此 CONNECT 本身没有 HTTP 正文。200 只表示接受隧道。"
         }
+        if httpsHandling == .cleartextPort {
+            return "\(policy)\n此 CONNECT 只转发字节，不记录内部握手或正文。若需查看明文 WebSocket 握手，可让客户端发送 ws:// 绝对 URL 的 Upgrade 请求。"
+        }
         if httpsHandling != nil {
             return "\(policy)\n本次仅转发加密字节，CONNECT 本身没有内部 HTTP 正文。若需抓取明文，请停止代理，开启 HTTPS 解密并确保 SSL 域名范围匹配；客户端信任当前 CA 后重新启动并发起请求。修改设置不会补解密这条已有记录。"
         }
@@ -180,7 +226,8 @@ struct CustomsTransaction: Identifiable, Sendable {
     var canCopyCurl: Bool {
         let encodings = requestHeaders.filter { $0.name.caseInsensitiveCompare("transfer-encoding") == .orderedSame }
             .flatMap { $0.value.lowercased().split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) } }
-        return finishedAt != nil && error == nil && !isTunnel && !requestBodyTruncated && !requestBodyIncomplete &&
+        return finishedAt != nil && error == nil && !isTunnel && !isWebSocket &&
+            !url.hasPrefix("ws://") && !url.hasPrefix("wss://") && !requestBodyTruncated && !requestBodyIncomplete &&
             (encodings.isEmpty || encodings == ["chunked"])
     }
 

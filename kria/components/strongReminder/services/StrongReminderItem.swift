@@ -62,6 +62,7 @@ nonisolated struct StrongReminderItem: Identifiable, Codable, Equatable {
     var hasDate = false
     var hasTime = false
     var date = Date()
+    var originalTimeZoneID: String?
     var repetition: StrongReminderRepeat = .never
     var recurrenceAnchor: Date?
     var nextOccurrenceID: UUID?

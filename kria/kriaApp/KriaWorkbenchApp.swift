@@ -90,6 +90,7 @@ private final class BatchAccessApplicationDelegate: NSObject, NSApplicationDeleg
 @main
 struct KriaWorkbenchApp: App {
     @Environment(\.openWindow) private var openWindow
+    @AppStorage(ReminderAssistant.enabledKey) private var assistantEnabled = true
     private static let workbenchID = "workbench"
 
     init() {
@@ -103,6 +104,11 @@ struct KriaWorkbenchApp: App {
             }
         }
         .windowStyle(.hiddenTitleBar)
+        .commands {
+            CommandGroup(after: .appSettings) {
+                Toggle("启用本机提醒助理", isOn: $assistantEnabled)
+            }
+        }
     }
 }
 #endif

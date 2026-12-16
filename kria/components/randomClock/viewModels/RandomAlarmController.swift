@@ -1,7 +1,7 @@
 import Combine
 import Foundation
 
-struct RandomClockInterval: Equatable {
+struct RandomClockInterval: Equatable, Sendable {
     static let limits = 1...120
     let minimum: Int
     let maximum: Int
@@ -33,6 +33,12 @@ final class RandomClockViewModel: ObservableObject {
 
     deinit {
         randomClockLoopTask?.cancel()
+    }
+
+    var skillStatusText: String {
+        let state = isEnabled ? "已开启" : "未开启"
+        let detail = isEnabled && statusText != "未开启" ? " · \(statusText)" : ""
+        return "随机闹钟\(state)，间隔 \(minIntervalMinutes)–\(maxIntervalMinutes) 分钟\(detail)。"
     }
 
     func setRandomClockEnabled(_ enabled: Bool) {

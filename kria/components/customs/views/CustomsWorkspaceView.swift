@@ -27,6 +27,14 @@ struct CustomsWorkspaceView: View {
                 }
             }
             .padding(.horizontal, 14).padding(.bottom, 10)
+            if let match = vm.systemProxyMatch, !vm.allowLocalProxy || (!vm.isRunning && !vm.isStarting) {
+                let reason = vm.allowLocalProxy ? "代理未运行。" : "海关未允许本机使用代理。"
+                Label("macOS 的 \(match.protocols) 代理仍指向本机 \(match.port) 端口。\(reason)\(CustomsProxyDisconnectAlert.recovery)",
+                      systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption).foregroundStyle(.orange)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 14).padding(.bottom, 8)
+            }
             if !vm.decryptHTTPS && vm.transactions.contains(where: { $0.isTunnel && $0.method == "CONNECT" }) {
                 HStack(spacing: 8) {
                     Image(systemName: "lock.shield")
@@ -34,6 +42,16 @@ struct CustomsWorkspaceView: View {
                     Spacer(minLength: 0)
                     Button("HTTPS 设置") { sheet = .settings }
                         .help("停止代理后开启 HTTPS 解密；手机还需完全信任 CA，再重新发起请求")
+                }
+                .font(.caption).foregroundStyle(.orange)
+                .padding(.horizontal, 14).padding(.bottom, 8)
+            }
+            if vm.decryptHTTPS, let transaction = vm.selectedTransaction, transaction.canRetryWithoutHTTPSDecryption {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle")
+                    Text("\(transaction.phase.title)失败。若只需访问 HTTPS/WSS，可停止代理后关闭解密，再重新启动。")
+                    Spacer(minLength: 0)
+                    Button("代理设置") { sheet = .settings }
                 }
                 .font(.caption).foregroundStyle(.orange)
                 .padding(.horizontal, 14).padding(.bottom, 8)
@@ -54,6 +72,12 @@ struct CustomsWorkspaceView: View {
         }
         .frame(minWidth: 820, minHeight: 580)
         .background(Color(nsColor: .windowBackgroundColor))
+        .onAppear { vm.refreshSystemProxyMatch() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            vm.refreshSystemProxyMatch()
+        }
+        .onChange(of: vm.portText) { _, _ in vm.refreshSystemProxyMatch() }
+        .onChange(of: vm.allowLocalProxy) { _, _ in vm.refreshSystemProxyMatch() }
         .sheet(item: $sheet) { item in
             switch item {
             case .settings: CustomsConfigurationSheet(vm: vm)
@@ -82,14 +106,14 @@ struct CustomsWorkspaceView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
             Divider().frame(height: 26)
-            Button(action: vm.toggleProxy) {
+            Button { vm.toggleProxy { CustomsProxyDisconnectAlert.confirm($0) } } label: {
                 Label(vm.isStarting ? "启动中…" : (vm.isRunning ? "停止代理" : "启动代理"),
                       systemImage: vm.isRunning ? "stop.fill" : "play.fill")
             }
             .buttonStyle(.borderedProminent)
             .tint(vm.isRunning ? Color(nsColor: .secondaryLabelColor) : nil)
             .disabled(vm.isStarting)
-            .help("启停本地代理；不会自动设置系统网络代理")
+            .help("停止前请恢复本机或手机的代理设置；海关不会自动修改系统网络代理")
             Button(action: vm.toggleRecording) {
                 Label(vm.isRecording ? "暂停录制" : "继续录制",
                       systemImage: vm.isRecording ? "pause.circle" : "record.circle")
@@ -147,17 +171,22 @@ struct CustomsWorkspaceView: View {
             }
             HStack(spacing: 8) {
                 Label("本机代理", systemImage: "desktopcomputer")
-                Text("服务器：127.0.0.1")
-                    .font(.system(.caption, design: .monospaced)).textSelection(.enabled)
-                Text("端口：\(vm.portText)").monospacedDigit().textSelection(.enabled)
-                Button(action: vm.copyEndpoint) { Label("复制地址", systemImage: "doc.on.doc") }
-                    .buttonStyle(.plain).help("复制 \(vm.endpoint)；填写 HTTP / HTTPS 代理时，服务器和端口分别填写，不加 http://")
+                if vm.allowLocalProxy {
+                    Text("服务器：127.0.0.1")
+                        .font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+                    Text("端口：\(vm.portText)").monospacedDigit().textSelection(.enabled)
+                    Button(action: vm.copyEndpoint) { Label("复制地址", systemImage: "doc.on.doc") }
+                        .buttonStyle(.plain).help("复制 \(vm.endpoint)；填写 HTTP / HTTPS 代理时，服务器和端口分别填写，不加 http://")
+                } else {
+                    Text("已关闭 · 如需使用，请在代理设置中开启")
+                        .foregroundStyle(.secondary)
+                }
                 Spacer(minLength: 0)
             }
             HStack(alignment: .top, spacing: 8) {
                 Label("手机 / 局域网", systemImage: "iphone")
                 if !vm.listenOnLAN {
-                    Text("当前仅允许本机连接")
+                    Text("局域网设备连接已关闭")
                 } else if vm.localProxyAddresses.isEmpty {
                     Text("未检测到局域网 IPv4 地址，请连接 Wi-Fi 或有线网络后刷新。")
                         .foregroundStyle(.secondary)
@@ -185,8 +214,8 @@ struct CustomsWorkspaceView: View {
                 }
             }
             Text(vm.listenOnLAN
-                 ? "局域网地址按「服务器:端口」展示，请分开填写。手机需与 Mac 在同一网络；启动代理后生效。"
-                 : "当前仅允许本机连接。手机使用前，请在代理设置中开启「允许局域网连接」，再启动代理；手机不要填写 127.0.0.1。")
+                 ? "局域网地址按「服务器:端口」展示，请分开填写。手机需与 Mac 在同一网络；停止代理前请恢复手机的 Wi-Fi 代理配置。"
+                 : "手机使用前，请在代理设置中开启「允许局域网设备连接」，再启动代理；手机不要填写 127.0.0.1。")
                 .foregroundStyle(vm.listenOnLAN ? Color.secondary : Color.orange)
             if let message = vm.message, !message.isEmpty {
                 Text(message).foregroundStyle(.orange).textSelection(.enabled)
@@ -353,7 +382,7 @@ private struct CustomsHostList: View {
         return Button { vm.selectTreeTransaction(id: transaction.id) } label: {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 5) {
-                    Image(systemName: transaction.isTunnel ? "lock.shield" : "arrow.up.arrow.down")
+                    Image(systemName: transaction.isWebSocket ? "arrow.left.arrow.right" : (transaction.isTunnel ? "lock.shield" : "arrow.up.arrow.down"))
                         .foregroundStyle(.secondary)
                     Text(transaction.method).font(.system(.caption, design: .monospaced).weight(.semibold))
                     Spacer(minLength: 0)
@@ -367,7 +396,7 @@ private struct CustomsHostList: View {
                     Text(transaction.startedAt, format: .dateTime.hour().minute().second().secondFraction(.fractional(3)))
                         .monospacedDigit()
                     Spacer(minLength: 0)
-                    Text(transaction.isTunnel ? "加密隧道" : CustomsDisplay.size(transaction.responseByteCount))
+                    Text(transaction.isWebSocket ? "WebSocket" : (transaction.isTunnel ? "CONNECT 隧道" : CustomsDisplay.size(transaction.responseByteCount)))
                 }
                 .foregroundStyle(.secondary)
             }
@@ -452,7 +481,7 @@ private struct CustomsTransactionTable: View {
             Table(vm.filteredTransactions, selection: $vm.selectedID) {
                 TableColumn("URL") { transaction in
                     HStack(spacing: 6) {
-                        Image(systemName: transaction.isTunnel ? "lock.shield" : "arrow.up.arrow.down")
+                        Image(systemName: transaction.isWebSocket ? "arrow.left.arrow.right" : (transaction.isTunnel ? "lock.shield" : "arrow.up.arrow.down"))
                             .foregroundStyle(.secondary)
                         Text(transaction.url).lineLimit(1).help(transaction.url)
                     }
@@ -516,7 +545,7 @@ private struct CustomsTransactionTable: View {
             } description: {
                 Text("启动代理不会自动更改系统或手机的网络设置。")
             } actions: {
-                Button("启动代理", action: vm.toggleProxy).buttonStyle(.borderedProminent)
+                Button("启动代理") { vm.toggleProxy() }.buttonStyle(.borderedProminent)
             }
         } else if !vm.isRecording {
             ContentUnavailableView {
@@ -538,9 +567,10 @@ private struct CustomsTransactionTable: View {
     }
 
     private var connectionPrompt: String {
-        if !vm.listenOnLAN { return "本机可使用 \(vm.endpoint)。当前仅允许本机连接。" }
-        if vm.localProxyAddresses.isEmpty { return "本机可使用 \(vm.endpoint)。手机接入前，请连接局域网并刷新地址。" }
-        return "本机可使用 \(vm.endpoint)。手机请使用底栏的局域网地址。"
+        let local = vm.allowLocalProxy ? "本机可使用 \(vm.endpoint)。" : "本机代理已关闭。"
+        if !vm.listenOnLAN { return local + "局域网设备连接已关闭。" }
+        if vm.localProxyAddresses.isEmpty { return local + "手机接入前，请连接局域网并刷新地址。" }
+        return local + "手机请使用底栏的局域网地址。"
     }
 
     private func copy(id: UUID?, original: Bool) {
@@ -615,8 +645,8 @@ private struct CustomsOverview: View {
                 ForEach(Array(transaction.phaseTimings.enumerated()), id: \.offset) { _, timing in
                     row(timing.phase.title, elapsed(from: timing.startedAt, to: timing.finishedAt, now: now))
                 }
-                row("响应来源", transaction.responseIsLocal ? "代理生成的诊断响应，不是源站响应" : (transaction.isTunnel ? "加密隧道；200 只表示隧道建立" : (transaction.statusCode == nil ? "尚未收到源站响应头" : "源站响应")))
-                row("响应字节", transaction.isTunnel && !transaction.responseIsLocal ? "不统计加密隧道内的 HTTP 正文" : "\(transaction.responseByteCount) B（\(CustomsDisplay.size(transaction.responseByteCount))）")
+                row("响应来源", responseSource)
+                row("响应字节", transaction.isWebSocket ? "不统计 WebSocket 消息帧" : (transaction.isTunnel && !transaction.responseIsLocal ? "不统计隧道内的正文" : "\(transaction.responseByteCount) B（\(CustomsDisplay.size(transaction.responseByteCount))）"))
                 row("正文已捕获", "请求 \(transaction.requestBody.count) B / 响应 \(transaction.responseBody.count) B")
                 row("改写字段", transaction.rewrittenHeaders.isEmpty ? "无" : transaction.rewrittenHeaders.joined(separator: ", "))
                 if transaction.requestBodyTruncated || transaction.responseBodyTruncated {
@@ -625,14 +655,21 @@ private struct CustomsOverview: View {
                 if transaction.requestBodyIncomplete {
                     row("上传", "正文未完整上传（可能被源站提前拒绝），禁止生成不完整的重放 cURL。")
                 }
-                if transaction.isTunnel {
-                    row(transaction.method == "CONNECT" ? "CONNECT" : "连接说明", transaction.connectNotice)
+                if transaction.isTunnel || transaction.isWebSocket {
+                    row(transaction.isWebSocket ? "WebSocket" : "CONNECT", transaction.connectNotice)
                 }
                 if let error = transaction.error { row("错误", error) }
             }
             .textSelection(.enabled)
             .frame(maxWidth: .infinity, alignment: .leading).padding(16)
         }
+    }
+
+    private var responseSource: String {
+        if transaction.responseIsLocal { return "代理生成的诊断响应，不是源站响应" }
+        if transaction.isWebSocket { return "源站 WebSocket 握手响应" }
+        if transaction.isTunnel { return "CONNECT 隧道；200 只表示隧道建立" }
+        return transaction.statusCode == nil ? "尚未收到源站响应头" : "源站响应"
     }
 
     private func elapsed(from start: Date, to end: Date?, now: Date) -> String {
@@ -701,7 +738,7 @@ private struct CustomsMessageDetail: View {
             if !isResponse && transaction.requestBodyIncomplete {
                 CustomsInlineNotice(text: "上传未完整结束，下方仅为已捕获的部分正文；此请求不可完整复制为 cURL。", warning: true)
             }
-            if transaction.isTunnel {
+            if transaction.isTunnel || transaction.isWebSocket {
                 CustomsInlineNotice(text: transaction.connectNotice, warning: transaction.error != nil)
                 if transaction.method == "CONNECT", let relatedID = transaction.relatedTransactionID {
                     Button("查看解密后的请求") { vm.selectTreeTransaction(id: relatedID) }
@@ -712,7 +749,7 @@ private struct CustomsMessageDetail: View {
             }
             if tab == .headers {
                 ResponseTextEditor(text: headerText)
-            } else if transaction.isTunnel && !(isResponse && transaction.responseIsLocal) {
+            } else if (transaction.isTunnel || transaction.isWebSocket) && !(isResponse && transaction.responseIsLocal) {
                 ResponseTextEditor(text: transaction.connectNotice)
             } else {
                 CustomsBodyPreview(
@@ -833,6 +870,9 @@ nonisolated private enum CustomsDisplay {
     static func status(_ transaction: CustomsTransaction) -> String {
         if transaction.responseIsLocal { return transaction.statusCode.map { "\($0) · 代理" } ?? "代理错误" }
         if transaction.error != nil { return transaction.statusCode.map { "\($0) · 错误" } ?? "错误" }
+        if transaction.isWebSocket && transaction.statusCode == 101 {
+            return transaction.finishedAt == nil ? "101 · 已连接" : "101 · 已结束"
+        }
         if transaction.isTunnel && transaction.statusCode == 200 {
             return transaction.finishedAt == nil ? "隧道已建" : "隧道结束"
         }
@@ -1027,12 +1067,19 @@ private struct CustomsConfigurationSheet: View {
             }
             Form {
                 TextField("监听端口", text: $vm.portText).frame(maxWidth: 300)
+                Toggle("允许本机使用代理", isOn: $vm.allowLocalProxy)
+                Text("默认关闭，不影响局域网设备。需要调试这台 Mac 时，开启后启动海关，再手动为应用或 macOS 配置代理。")
+                    .font(.caption).foregroundStyle(.secondary)
                 Toggle("允许局域网设备连接", isOn: lanBinding)
                 Text("默认允许局域网设备连接，可手动关闭。启用 LAN 会暴露调试代理，请仅在受信任网络使用。")
                     .font(.caption).foregroundStyle(.secondary)
+                if !vm.allowLocalProxy && !vm.listenOnLAN {
+                    Text("两项都关闭时，无法启动代理。")
+                        .font(.caption).foregroundStyle(.orange)
+                }
                 Divider()
                 Toggle("解密 HTTPS", isOn: $vm.decryptHTTPS)
-                Text("默认开启；仅对指定域名进行解密，可手动关闭。客户端必须安装并信任当前 CA，且使用此代理。")
+                Text("新配置默认关闭。关闭时 HTTPS/WSS 仍可通过 CONNECT 透传，不需要海关 CA；仅在需要查看明文或改写 Header 时开启。客户端必须信任当前 CA。")
                     .font(.caption).foregroundStyle(.secondary)
                 VStack(alignment: .leading, spacing: 6) {
                     Text("SSL 解密域名（逗号或换行分隔）")
@@ -1040,13 +1087,13 @@ private struct CustomsConfigurationSheet: View {
                         .font(.system(.callout, design: .monospaced))
                         .frame(height: 78)
                         .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color.secondary.opacity(0.25)))
-                    Text("* 匹配所有域名；可使用 api.example.com 或 *.example.com。建议缩小解密范围。")
+                    Text("建议只填写需要调试的域名，例如 api.example.com 或 *.example.com；* 会解密所有域名，可能影响不信任海关 CA 的客户端。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 .disabled(!vm.decryptHTTPS)
             }
             .formStyle(.grouped).disabled(locked)
-            CustomsInlineNotice(text: "仅支持 HTTP/1.1（兼容 HTTP/1.0），目前不支持 WebSocket 抓包。使用 SSL pinning 的 App 可能拒绝代理证书；安装 CA 不会绕过证书固定。不会自动修改系统代理。仅在你主动确认安装后，设置当前用户的 SSL 根证书信任；无默认自动信任。")
+            CustomsInlineNotice(text: "支持 HTTP/1.1（兼容 HTTP/1.0）和 WebSocket 双向转发。可见的 WebSocket 握手会记录 Headers，消息帧不录制。使用 SSL pinning 的 App 可能拒绝代理证书；安装 CA 不会绕过证书固定。不会自动修改系统代理。仅在你主动确认安装后，设置当前用户的 SSL 根证书信任；无默认自动信任。")
             certificateButtons
             if let validationError { Text(validationError).foregroundStyle(.red).font(.callout) }
             Divider()

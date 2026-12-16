@@ -1,10 +1,17 @@
 import AppKit
+import Combine
 import SwiftUI
 
 public struct WorkbenchView: View {
     @ObservedObject private var desktopPet: DynamicThemeWindowController
     @AppStorage(WorkbenchTheme.storageKey) private var theme = WorkbenchTheme.none
     @State private var paletteState = PaletteState.closed
+    @AppStorage(ReminderAssistant.enabledKey) private var assistantEnabled = true
+    @ObservedObject private var modelSettings = WorkbenchModelSettings.shared
+    @StateObject private var assistantSession: ReminderAssistantSession
+    @StateObject private var windowReference: AssistantWindowReference
+    @State private var showsSettings = false
+    @State private var reminderUnavailable = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private let reopenWorkbench: () -> Void
 
@@ -17,25 +24,41 @@ public struct WorkbenchView: View {
     init(desktopPet: DynamicThemeWindowController, reopenWorkbench: @escaping () -> Void = {}) {
         self.desktopPet = desktopPet
         self.reopenWorkbench = reopenWorkbench
+        let reference = AssistantWindowReference()
+        _windowReference = StateObject(wrappedValue: reference)
+        _assistantSession = StateObject(wrappedValue: ReminderAssistantSession(
+            assistant: ReminderAssistant(store: .shared), openWorkspace: { [weak reference] skill in
+                guard let reference else { throw WorkbenchModelError.workspaceUnavailable }
+                try reference.open(skill)
+            }, modelConnection: { try WorkbenchModelSettings.shared.conversationConnection() }))
     }
 
     public var body: some View {
         GeometryReader { geometry in
             let cardWidth = geometry.size.width - 2 * WorkbenchPaletteLayout.contentInset
-            ScrollView {
-                VStack(alignment: .leading, spacing: WorkbenchPaletteLayout.sectionSpacing) {
-                    header
-                    BatchAccessFeatureView()
-                    CustomsFeatureView()
-                    RandomClockFeatureView(showsDetailsOnRight: cardWidth >= 960)
-                    StrongReminderFeatureView()
+            VStack(alignment: .leading, spacing: WorkbenchPaletteLayout.sectionSpacing) {
+                header
+                ZStack {
+                    toolList(cardWidth: cardWidth)
+                        .opacity(assistantSession.isExpanded ? 0 : 1)
+                        .allowsHitTesting(!assistantSession.isExpanded)
+                        .accessibilityHidden(assistantSession.isExpanded)
+                        .disabled(assistantSession.isExpanded)
+                    if assistantEnabled {
+                        ReminderAssistantView(session: assistantSession, modelConfiguration: modelSettings.configuration,
+                                              onCollapse: collapseAssistant, openReminder: openSelectedReminder,
+                                              openSettings: { showsSettings = true })
+                            .padding(.horizontal, WorkbenchPaletteLayout.contentInset)
+                            .padding(.bottom, WorkbenchPaletteLayout.contentInset)
+                            .opacity(assistantSession.isExpanded ? 1 : 0)
+                            .allowsHitTesting(assistantSession.isExpanded)
+                            .accessibilityHidden(!assistantSession.isExpanded)
+                            .disabled(!assistantSession.isExpanded)
+                    }
                 }
-                .padding(WorkbenchPaletteLayout.contentInset)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(maxHeight: .infinity)
             }
-            .onScrollGeometryChange(for: CGFloat.self, of: { $0.contentOffset.y }) { _, _ in
-                paletteState = .closed
-            }
+            .padding(.top, WorkbenchPaletteLayout.contentInset)
         }
         .frame(minWidth: 920, minHeight: 720, alignment: .topLeading)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -63,6 +86,9 @@ public struct WorkbenchView: View {
                                      onOpenManual: {
                                          paletteState = .closed
                                          WorkbenchManualWindow.show()
+                                     }, onOpenSettings: {
+                                         paletteState = .closed
+                                         showsSettings = true
                                      })
                         .position(x: menu.midX, y: menu.midY)
                     if paletteState == .themes {
@@ -74,12 +100,28 @@ public struct WorkbenchView: View {
                 }
             }
         }
-        .onExitCommand { paletteState = .closed }
+        .onExitCommand {
+            if paletteState != .closed { paletteState = .closed }
+            else if assistantSession.isExpanded { collapseAssistant() }
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
             paletteState = .closed
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
             paletteState = .closed
+        }
+        .background(StrongReminderWindowReader { windowReference.window = $0 })
+        .onChange(of: assistantEnabled) { _, enabled in
+            if !enabled { animateAssistant { assistantSession.disable() } }
+        }
+        .onChange(of: modelSettings.contextID) { _, _ in assistantSession.modelConfigurationChanged() }
+        .sheet(isPresented: $showsSettings) {
+            WorkbenchModelSettingsView(settings: modelSettings)
+        }
+        .alert("无法打开这条提醒", isPresented: $reminderUnavailable) {
+            Button("知道了", role: .cancel) { }
+        } message: {
+            Text("提醒可能已被删除，或工作台窗口尚未就绪。")
         }
         .onAppear { StrongReminderStore.shared.start() }
     }
@@ -103,11 +145,81 @@ public struct WorkbenchView: View {
                 .allowsHitTesting(false)
                 .anchorPreference(key: WorkbenchPaletteAnchor.self, value: .bounds) { $0 }
         }
+        .padding(.horizontal, WorkbenchPaletteLayout.contentInset)
+    }
+
+    private func toolList(cardWidth: CGFloat) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: WorkbenchPaletteLayout.sectionSpacing) {
+                if assistantEnabled {
+                    ReminderAssistantCard(session: assistantSession, onOpen: expandAssistant)
+                }
+                ForEach(WorkbenchSkill.allCases, id: \.self) { skill in
+                    switch skill {
+                    case .batchAccess: BatchAccessFeatureView()
+                    case .customs: CustomsFeatureView()
+                    case .randomClock: RandomClockFeatureView(showsDetailsOnRight: cardWidth >= 960)
+                    case .reminder: StrongReminderFeatureView()
+                    }
+                }
+            }
+            .padding(.horizontal, WorkbenchPaletteLayout.contentInset)
+            .padding(.top, 2)
+            .padding(.bottom, WorkbenchPaletteLayout.contentInset)
+        }
+        .onScrollGeometryChange(for: CGFloat.self, of: { $0.contentOffset.y }) { _, _ in paletteState = .closed }
+    }
+
+    private func expandAssistant() {
+        guard assistantEnabled else { return }
+        paletteState = .closed
+        if let window = windowReference.window, StrongReminderWindowLauncher.shared.isShowing(attachedTo: window) {
+            StrongReminderWindowLauncher.shared.closeWindow()
+        }
+        animateAssistant { assistantSession.expand() }
+    }
+
+    private func collapseAssistant() {
+        if paletteState != .closed {
+            paletteState = .closed
+            return
+        }
+        animateAssistant { assistantSession.collapse() }
+    }
+
+    private func animateAssistant(_ update: () -> Void) {
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18), update)
+    }
+
+    private func openSelectedReminder(_ id: UUID) {
+        guard let item = StrongReminderStore.shared.item(id: id), let window = windowReference.window else {
+            reminderUnavailable = true
+            return
+        }
+        animateAssistant { assistantSession.collapse() }
+        let launcher = StrongReminderWindowLauncher.shared
+        launcher.showWindow(attachedTo: window)
+        launcher.detailsSession.select(item)
     }
 
     private func toggleThemePicker() {
         withAnimation(reduceMotion ? nil : .easeOut(duration: 0.19)) {
             paletteState = paletteState == .themes ? .palette : .themes
+        }
+    }
+}
+
+@MainActor
+private final class AssistantWindowReference: ObservableObject {
+    weak var window: NSWindow?
+
+    func open(_ skill: WorkbenchSkill) throws {
+        guard let window, window.isVisible else { throw WorkbenchModelError.workspaceUnavailable }
+        switch skill {
+        case .batchAccess: BatchAccessWindowLauncher.showWindow()
+        case .customs: CustomsWindowLauncher.showWindow()
+        case .reminder: StrongReminderWindowLauncher.shared.showWindow(attachedTo: window)
+        case .randomClock: throw WorkbenchModelError.workspaceUnavailable
         }
     }
 }
@@ -194,13 +306,13 @@ nonisolated enum WorkbenchPaletteLayout {
     }
 
     enum Slot: CaseIterable, Hashable {
-        case center, themePicker, upperLeft, manual, desktopPet, lowerRight, lowerLeft
+        case center, themePicker, settings, manual, desktopPet, lowerRight, lowerLeft
 
         var theme: WorkbenchTheme {
             switch self {
             case .center: .silverBlue
             case .themePicker: .creamYellow
-            case .upperLeft: .mistBlue
+            case .settings: .mistBlue
             case .manual: .mintGreen
             case .desktopPet: .lavender
             case .lowerRight: .cherryPink
@@ -213,7 +325,7 @@ nonisolated enum WorkbenchPaletteLayout {
             switch self {
             case .center: return .zero
             case .themePicker: return CGSize(width: -pitch, height: 0)
-            case .upperLeft: return CGSize(width: -pitch / 2, height: -row)
+            case .settings: return CGSize(width: -pitch / 2, height: -row)
             case .manual: return CGSize(width: pitch / 2, height: -row)
             case .desktopPet: return CGSize(width: pitch, height: 0)
             case .lowerRight: return CGSize(width: pitch / 2, height: row)
@@ -242,10 +354,12 @@ struct WorkbenchPalette: View {
     let onSelect: () -> Void
     var onToggleThemePicker: () -> Void = {}
     var onOpenManual: () -> Void = {}
+    var onOpenSettings: () -> Void = {}
     @State private var centerHovered = false
     @State private var petHovered = false
     @State private var themePickerHovered = false
     @State private var manualHovered = false
+    @State private var settingsHovered = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -274,7 +388,7 @@ struct WorkbenchPalette: View {
             .buttonStyle(.plain)
             .accessibilityLabel(centerTitle)
             .accessibilityValue(isExpanded ? "已展开" : "已收起")
-            .help("\(centerTitle)：背景主题色、桌宠和操作手册")
+            .help("\(centerTitle)：背景主题色、设置、桌宠和操作手册")
             .onHover { centerHovered = $0 }
             .position(center)
 
@@ -290,6 +404,18 @@ struct WorkbenchPalette: View {
                 .onHover { themePickerHovered = $0 }
                 .onDisappear { themePickerHovered = false }
                 .position(WorkbenchPaletteLayout.position(of: .themePicker, isExpanded: true))
+
+                Button(action: onOpenSettings) {
+                    Color.clear.frame(width: tile.width, height: tile.height)
+                        .contentShape(WorkbenchPaletteHexagon())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("设置")
+                .accessibilityIdentifier("workbench.palette.settings")
+                .help("设置 · AI 模型")
+                .onHover { settingsHovered = $0 }
+                .onDisappear { settingsHovered = false }
+                .position(WorkbenchPaletteLayout.position(of: .settings, isExpanded: true))
 
                 Button(action: onOpenManual) {
                     Color.clear.frame(width: tile.width, height: tile.height)
@@ -322,6 +448,7 @@ struct WorkbenchPalette: View {
         return switch slot {
         case .center: centerHovered
         case .themePicker: themePickerHovered || isThemePickerOpen
+        case .settings: settingsHovered
         case .manual: manualHovered
         case .desktopPet: petHovered
         default: false
@@ -332,6 +459,7 @@ struct WorkbenchPalette: View {
         guard isExpanded else { return nil }
         return switch slot {
         case .themePicker: isThemePickerOpen ? "chevron.right" : "chevron.left"
+        case .settings: "gearshape"
         case .manual: "book.closed"
         case .desktopPet: isPetEnabled ? "eye.slash" : "eye"
         default: nil
@@ -625,26 +753,15 @@ struct WorkbenchToolCard<Icon: View, Details: View, Action: View>: View {
     let title: String
     let summary: String
     var subtitle: String? = nil
+    var onTitleClick: (() -> Void)? = nil
     @ViewBuilder var icon: () -> Icon
     @ViewBuilder var details: () -> Details
     @ViewBuilder var action: () -> Action
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            HStack(spacing: 12) {
-                icon()
-                    .frame(width: WorkbenchIconMetrics.size, height: WorkbenchIconMetrics.size)
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title).font(.system(size: 22, weight: .semibold))
-                        .accessibilityAddTraits(.isHeader)
-                    Text(subtitle ?? summary).font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Spacer(minLength: 8)
-                action().fixedSize()
-            }
+            WorkbenchToolHeading(title: title, subtitle: subtitle ?? summary, onTitleClick: onTitleClick,
+                                 icon: icon, action: action)
             if subtitle != nil {
                 Text(summary).font(.system(size: 13)).foregroundStyle(.secondary)
             }
@@ -653,6 +770,41 @@ struct WorkbenchToolCard<Icon: View, Details: View, Action: View>: View {
         .padding(20)
         .frame(maxWidth: .infinity, alignment: .leading)
         .modifier(WorkbenchCardStyle())
+    }
+}
+
+struct WorkbenchToolHeading<Icon: View, Action: View>: View {
+    let title: String
+    let subtitle: String
+    var onTitleClick: (() -> Void)? = nil
+    @ViewBuilder var icon: () -> Icon
+    @ViewBuilder var action: () -> Action
+
+    var body: some View {
+        HStack(spacing: 12) {
+            if let onTitleClick {
+                heading.contentShape(Rectangle()).onTapGesture(perform: onTitleClick)
+            } else {
+                heading
+            }
+            action().fixedSize()
+        }
+    }
+
+    private var heading: some View {
+        HStack(spacing: 12) {
+            icon()
+                .frame(width: WorkbenchIconMetrics.size, height: WorkbenchIconMetrics.size)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.system(size: 22, weight: .semibold))
+                    .accessibilityAddTraits(.isHeader)
+                Text(subtitle).font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 8)
+        }
     }
 }
 

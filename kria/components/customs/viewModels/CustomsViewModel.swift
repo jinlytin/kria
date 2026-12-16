@@ -24,13 +24,15 @@ final class CustomsViewModel: ObservableObject {
     private var reconcilingSelection = false
     @Published var portText = "8888"
     @Published var listenOnLAN = true
-    @Published var decryptHTTPS = true
-    @Published var sslHostsText = "*"
+    @Published var allowLocalProxy = false
+    @Published var decryptHTTPS = false
+    @Published var sslHostsText = ""
     @Published var rewriteEnabled = true
     @Published var headerRules = [CustomsHeaderRule(name: "swimlane")]
     @Published var isRecording = true
     @Published private(set) var isRunning = false
     @Published private(set) var isStarting = false
+    @Published private(set) var systemProxyMatch: CustomsSystemProxyMatch?
     @Published var message: String?
     @Published private(set) var certificateBusy = false
     @Published private(set) var certificateInfo: CustomsCertificateInfo?
@@ -45,6 +47,8 @@ final class CustomsViewModel: ObservableObject {
     private(set) var certificateTask: Task<Void, Never>?
 
     private var server: CustomsProxyServer?
+    private var listeningPort: UInt16?
+    private let systemProxySettings: () -> [String: Any]
     private var epoch = UUID()
     private var ignoredIDs: Set<UUID> = []
     private var clearedAt = Date.distantPast
@@ -54,7 +58,9 @@ final class CustomsViewModel: ObservableObject {
 
     init(storageURL: URL? = nil,
          certificateManager: CustomsCertificateManager = CustomsCertificateManager(),
-         certificateDownloadServer: CustomsCertificateDownloadServer = CustomsCertificateDownloadServer()) {
+         certificateDownloadServer: CustomsCertificateDownloadServer = CustomsCertificateDownloadServer(),
+         systemProxySettings: @escaping () -> [String: Any] = CustomsSystemProxyMatch.currentSettings) {
+        self.systemProxySettings = systemProxySettings
         self.certificateManager = certificateManager
         self.certificateDownloadServer = certificateDownloadServer
         localIPv4Addresses = CustomsCertificateDownloadServer.localIPv4Addresses()
@@ -157,9 +163,16 @@ final class CustomsViewModel: ObservableObject {
         return nil
     }
 
-    func toggleProxy() {
-        if isRunning || isStarting { shutdown(); return }
+    func toggleProxy(confirmDisconnect: (CustomsSystemProxyMatch) -> Bool = { _ in false }) {
+        if isRunning || isStarting {
+            _ = requestShutdown(confirmDisconnect: confirmDisconnect)
+            return
+        }
         guard !certificateBusy else { message = "证书操作进行中，请完成后再启动代理"; return }
+        guard allowLocalProxy || listenOnLAN else {
+            message = "请在代理设置中至少允许本机或局域网设备连接，再启动代理。"
+            return
+        }
         guard let port = UInt16(portText), port >= 1024 else { message = "端口应为 1024–65535 的整数"; return }
         guard let error = validateRules() else {
             let patterns = sslHostsText.components(separatedBy: CharacterSet(charactersIn: ",\n "))
@@ -181,12 +194,16 @@ final class CustomsViewModel: ObservableObject {
                 }
             }
             self.server = server
+            listeningPort = port
+            refreshSystemProxyMatch()
             server.setRecording(isRecording)
             do {
-                try server.start(configuration: .init(port: port, listenOnLAN: listenOnLAN, decryptHTTPS: decryptHTTPS,
-                    sslHosts: patterns, rewriteEnabled: rewriteEnabled, headerRules: headerRules))
+                try server.start(configuration: .init(port: port, listenOnLAN: listenOnLAN, allowLocalProxy: allowLocalProxy,
+                    decryptHTTPS: decryptHTTPS, sslHosts: patterns, rewriteEnabled: rewriteEnabled, headerRules: headerRules))
             } catch {
-                self.server = nil; isStarting = false; message = error.localizedDescription
+                self.server = nil; listeningPort = nil
+                isStarting = false; message = error.localizedDescription
+                refreshSystemProxyMatch()
             }
             return
         }
@@ -196,7 +213,10 @@ final class CustomsViewModel: ObservableObject {
     private func receive(_ event: CustomsProxyEvent) {
         switch event {
         case .started: isStarting = false; isRunning = true
-        case .stopped: isStarting = false; isRunning = false
+        case .stopped:
+            isStarting = false; isRunning = false
+            listeningPort = nil
+            refreshSystemProxyMatch()
         case .failed(let error): message = error
         case .transaction(let value):
             guard value.startedAt > clearedAt, !ignoredIDs.contains(value.id) else { return }
@@ -228,8 +248,9 @@ final class CustomsViewModel: ObservableObject {
         }
         server?.updateRules(headerRules, enabled: rewriteEnabled)
         do {
-            let settings = Settings(port: portText, listenOnLAN: listenOnLAN, decryptHTTPS: decryptHTTPS,
-                                    sslHosts: sslHostsText, rewriteEnabled: rewriteEnabled, headerRules: headerRules)
+            let settings = Settings(port: portText, listenOnLAN: listenOnLAN, allowLocalProxy: allowLocalProxy,
+                                    decryptHTTPS: decryptHTTPS, sslHosts: sslHostsText, rewriteEnabled: rewriteEnabled,
+                                    headerRules: headerRules)
             let directory = storageURL.deletingLastPathComponent()
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             try JSONEncoder().encode(settings).write(to: storageURL, options: .atomic)
@@ -240,6 +261,7 @@ final class CustomsViewModel: ObservableObject {
     private struct Settings: Codable {
         var port: String
         var listenOnLAN: Bool
+        var allowLocalProxy: Bool? // Absent in settings saved before local proxy opt-in.
         var decryptHTTPS: Bool
         var sslHosts: String
         var rewriteEnabled: Bool
@@ -251,6 +273,7 @@ final class CustomsViewModel: ObservableObject {
             let settings = try JSONDecoder().decode(Settings.self, from: Data(contentsOf: storageURL))
             portText = settings.port; decryptHTTPS = settings.decryptHTTPS; sslHostsText = settings.sslHosts
             listenOnLAN = settings.listenOnLAN
+            allowLocalProxy = settings.allowLocalProxy ?? false
             rewriteEnabled = settings.rewriteEnabled; headerRules = settings.headerRules
             if !headerRules.contains(where: { $0.name.caseInsensitiveCompare("swimlane") == .orderedSame }) {
                 headerRules.insert(CustomsHeaderRule(name: "swimlane"), at: 0)
@@ -410,13 +433,34 @@ final class CustomsViewModel: ObservableObject {
         localIPv4Addresses = CustomsCertificateDownloadServer.localIPv4Addresses()
     }
     func copyProxyAddress(_ address: String) {
-        guard address == endpoint || localProxyAddresses.contains(address) else { return }
+        guard (allowLocalProxy && address == endpoint) || (listenOnLAN && localProxyAddresses.contains(address)) else { return }
         NSPasteboard.general.clearContents(); NSPasteboard.general.setString(address, forType: .string)
     }
     func copyEndpoint() { copyProxyAddress(endpoint) }
+    func refreshSystemProxyMatch() {
+        guard let port = listeningPort ?? UInt16(portText) else {
+            systemProxyMatch = nil
+            return
+        }
+        let match = CustomsSystemProxyMatch.detect(in: systemProxySettings(), port: port,
+            localAddresses: CustomsCertificateDownloadServer.localIPv4Addresses())
+        if systemProxyMatch != match { systemProxyMatch = match }
+    }
+
+    @discardableResult
+    func requestShutdown(confirmDisconnect: (CustomsSystemProxyMatch) -> Bool) -> Bool {
+        if isRunning || isStarting {
+            refreshSystemProxyMatch()
+            if let match = systemProxyMatch, !confirmDisconnect(match) { return false }
+        }
+        shutdown()
+        return true
+    }
+
     func shutdown() {
         stopCertificateDownload()
-        epoch = UUID(); server?.stop(); server = nil; isRunning = false; isStarting = false
+        epoch = UUID(); server?.stop(); server = nil; listeningPort = nil; isRunning = false; isStarting = false
+        refreshSystemProxyMatch()
         for index in transactions.indices where transactions[index].finishedAt == nil {
             transactions[index].error = "代理已停止，连接已取消"
             transactions[index].finishTiming()

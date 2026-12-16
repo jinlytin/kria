@@ -98,8 +98,8 @@ final class StrongReminderAlertCoordinator: NSObject, NSWindowDelegate, StrongRe
         // Closing is explicitly equivalent to snoozing, never silently losing an alert.
         isHandlingWindowClose = true
         defer { isHandlingWindowClose = false }
-        if let store { store.snooze(ids: store.activeIDs) }
-        return true
+        guard let store else { return true }
+        return store.snooze(ids: store.activeIDs)
     }
 }
 

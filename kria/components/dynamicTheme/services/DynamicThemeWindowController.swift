@@ -209,7 +209,8 @@ final class DynamicThemePlayerView: NSView, NSMenuItemValidation {
 @MainActor
 final class DynamicThemeWindowController: NSObject, ObservableObject {
     static let shared = DynamicThemeWindowController()
-    static let footprintScale: CGFloat = sqrt(0.5)
+    // Keep the previous half-area footprint as the baseline, then reduce both dimensions to two-thirds.
+    private static let footprintScale: CGFloat = sqrt(0.5) * (2.0 / 3.0)
     @Published private(set) var isPetEnabled = true
     var toggleTitle: String { isPetEnabled ? "隐藏桌宠" : "显示桌宠" }
     private(set) var themeWindow: NSWindow?

@@ -240,6 +240,7 @@ nonisolated final class CustomsCertificateViewModelTests: XCTestCase {
             let key = try Data(contentsOf: fixture.keyURL)
             fixture.vm.portText = String(try unusedLoopbackPort())
             fixture.vm.listenOnLAN = false
+            fixture.vm.allowLocalProxy = true
             fixture.vm.decryptHTTPS = false // Proxy's default shared authority is never prepared or used for TLS.
             fixture.vm.toggleProxy()
             try await waitForProxyStart(fixture.vm)
