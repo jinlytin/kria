@@ -1,3 +1,4 @@
+import Compression
 import Foundation
 import zlib
 
@@ -19,11 +20,11 @@ nonisolated enum CustomsBodyDecoder {
 
         var errorDescription: String? {
             switch self {
-            case .unsupported(let encoding): return "不支持 Content-Encoding: \(encoding)（br / Brotli 暂不支持）"
+            case .unsupported(let encoding): return "不支持 Content-Encoding: \(encoding)"
             case .truncated: return "压缩正文不完整或已截断，无法验证完整解压结果"
             case .outputTooLarge: return "解压输出超过 512 KiB 安全上限，已停止解压"
             case .invalidStream: return "压缩数据损坏、校验失败或包含无效尾部数据"
-            case .initialization: return "系统 zlib 解码器初始化失败"
+            case .initialization: return "系统解码器初始化失败"
             }
         }
     }
@@ -36,7 +37,7 @@ nonisolated enum CustomsBodyDecoder {
             .filter { !$0.isEmpty && $0 != "identity" }
         guard !encodings.isEmpty else { return Output(data: Data(data.prefix(outputLimit)), decodedEncodings: []) }
         guard encodings.count <= 4 else { throw Failure.unsupported(contentEncoding) }
-        for encoding in encodings where !["gzip", "x-gzip", "deflate"].contains(encoding) {
+        for encoding in encodings where !["gzip", "x-gzip", "deflate", "br"].contains(encoding) {
             throw Failure.unsupported(encoding)
         }
         guard !truncated, data.count <= outputLimit else { throw Failure.truncated }
@@ -50,11 +51,54 @@ nonisolated enum CustomsBodyDecoder {
                     // Some HTTP servers send raw DEFLATE instead of RFC 1950 wrapped data.
                     bytes = try inflateData(bytes, windowBits: -15, concatenatedGzip: false)
                 }
+            } else if encoding == "br" {
+                bytes = try decodeBrotli(bytes)
             } else {
                 bytes = try inflateData(bytes, windowBits: 15 + 16, concatenatedGzip: true)
             }
         }
         return Output(data: bytes, decodedEncodings: encodings)
+    }
+
+    private static func decodeBrotli(_ input: Data) throws -> Data {
+        guard !input.isEmpty else { throw Failure.truncated }
+        var output = Data()
+        var scratch = [UInt8](repeating: 0, count: 16 * 1024)
+        let scratchSize = scratch.count
+        return try input.withUnsafeBytes { rawInput in
+            let source = rawInput.bindMemory(to: UInt8.self).baseAddress!
+            return try scratch.withUnsafeMutableBufferPointer { buffer in
+                let destination = buffer.baseAddress!
+                var stream = compression_stream(dst_ptr: destination, dst_size: 0,
+                                                src_ptr: source, src_size: 0, state: nil)
+                guard compression_stream_init(&stream, COMPRESSION_STREAM_DECODE, COMPRESSION_BROTLI) == COMPRESSION_STATUS_OK else {
+                    throw Failure.initialization
+                }
+                defer { compression_stream_destroy(&stream) }
+                stream.src_ptr = source
+                stream.src_size = rawInput.count
+                while true {
+                    try Task.checkCancellation()
+                    let remaining = outputLimit - output.count
+                    let capacity = min(scratchSize, remaining + 1)
+                    let availableBefore = stream.src_size
+                    stream.dst_ptr = destination
+                    stream.dst_size = capacity
+                    let status = compression_stream_process(&stream, Int32(COMPRESSION_STREAM_FINALIZE.rawValue))
+                    let produced = capacity - stream.dst_size
+                    guard produced <= remaining else { throw Failure.outputTooLarge }
+                    output.append(destination, count: produced)
+                    if status == COMPRESSION_STATUS_END {
+                        guard stream.src_size == 0 else { throw Failure.invalidStream }
+                        return output
+                    }
+                    guard status == COMPRESSION_STATUS_OK else { throw Failure.invalidStream }
+                    if produced == 0 && stream.src_size == availableBefore {
+                        throw stream.src_size == 0 ? Failure.truncated : Failure.invalidStream
+                    }
+                }
+            }
+        }
     }
 
     private static func inflateData(_ input: Data, windowBits: Int32, concatenatedGzip: Bool) throws -> Data {

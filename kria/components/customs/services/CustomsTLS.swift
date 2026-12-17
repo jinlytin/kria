@@ -107,11 +107,11 @@ nonisolated final class CustomsTLSTransport: CustomsRelayTransport, @unchecked S
             return
         }
     }
-    func read(maximum: Int) throws -> Data { try read(maximum: maximum, allowsIdle: false) }
-    func read(maximum: Int = 32_768, allowsIdle: Bool) throws -> Data {
+    func read(maximum: Int) throws -> Data { try read(maximum: maximum, timeout: CustomsSocket.ioTimeout) }
+    func read(maximum: Int, timeout: TimeInterval?) throws -> Data {
         var data = Data(count: maximum)
         var processed = 0
-        let deadline = allowsIdle ? Date.distantFuture : Date().addingTimeInterval(CustomsSocket.ioTimeout)
+        let deadline = timeout.map { Date().addingTimeInterval($0) } ?? .distantFuture
         while true {
             ioLock.lock()
             let status = data.withUnsafeMutableBytes { SSLRead(context, $0.baseAddress!, maximum, &processed) }

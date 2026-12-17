@@ -187,6 +187,8 @@ struct CustomsTransaction: Identifiable, Sendable {
             let stage = phaseTimings.isEmpty ? "未记录阶段" : phase.title
             let guidance: String
             switch phase {
+            case .dns:
+                guidance = "海关尚未拿到目标地址，没有连接源站。CONNECT 由运行海关的 Mac 解析目标域名；请检查 Mac 能否解析同一域名，以及内网、VPN 和 DNS 配置。"
             case .clientTLS:
                 guidance = "客户端 TLS 握手未完成；可能是客户端中止、CA 信任问题或 App 证书绑定。不能仅凭连接重置认定 CA 未信任。"
             case .upstreamTLS:
@@ -221,6 +223,27 @@ struct CustomsTransaction: Identifiable, Sendable {
             return "\(policy)\n本次仅转发加密字节，CONNECT 本身没有内部 HTTP 正文。若需抓取明文，请停止代理，开启 HTTPS 解密并确保 SSL 域名范围匹配；客户端信任当前 CA 后重新启动并发起请求。修改设置不会补解密这条已有记录。"
         }
         return "\(policy)\nCONNECT 本身不包含内部 HTTP 正文，200 只表示接受隧道。请使用当前版本重新抓取，查看处理阶段和解密配置。"
+    }
+
+    /// Diagnostic metadata is separate from replay: never copy raw URLs, headers or bodies.
+    var diagnosticSummary: String {
+        let components = URLComponents(string: url)
+        let targetHost = components?.host ?? "未知"
+        let target = components?.port.map { "\(targetHost):\($0)" } ?? targetHost
+        let status: String
+        if let statusCode {
+            if responseIsLocal { status = "\(statusCode)（海关生成，非源站响应）" }
+            else if method == "CONNECT" { status = "\(statusCode)（CONNECT 状态，非接口响应）" }
+            else { status = String(statusCode) }
+        } else {
+            status = "未收到"
+        }
+        var lines = ["海关请求诊断", "方法：\(method)", "目标：\(target)", "状态：\(status)",
+                     "开始时间：\(startedAt.formatted(.iso8601))",
+                     "\(error == nil ? "处理阶段" : "失败阶段")：\(phase.title)"]
+        if let httpsHandling { lines.append("HTTPS 处理：\(httpsHandling.title)") }
+        if let error { lines.append("错误：\(error)") }
+        return lines.joined(separator: "\n")
     }
 
     var canCopyCurl: Bool {
@@ -273,6 +296,7 @@ struct CustomsRequestTreeNode: Identifiable {
 enum CustomsProxyEvent: Sendable {
     case started
     case stopped
+    case localProxyDenied
     case transaction(CustomsTransaction)
     case failed(String)
 }

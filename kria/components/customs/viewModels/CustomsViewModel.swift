@@ -33,6 +33,7 @@ final class CustomsViewModel: ObservableObject {
     @Published private(set) var isRunning = false
     @Published private(set) var isStarting = false
     @Published private(set) var systemProxyMatch: CustomsSystemProxyMatch?
+    @Published private(set) var didRejectLocalProxy = false
     @Published var message: String?
     @Published private(set) var certificateBusy = false
     @Published private(set) var certificateInfo: CustomsCertificateInfo?
@@ -184,6 +185,7 @@ final class CustomsViewModel: ObservableObject {
             if decryptHTTPS && patterns.isEmpty { message = "开启 HTTPS 解密时请至少填写一个 SSL 域名范围"; return }
             saveRules()
             refreshProxyAddresses()
+            didRejectLocalProxy = false
             isStarting = true; message = nil
             epoch = UUID()
             let currentEpoch = epoch
@@ -218,6 +220,7 @@ final class CustomsViewModel: ObservableObject {
             listeningPort = nil
             refreshSystemProxyMatch()
         case .failed(let error): message = error
+        case .localProxyDenied: didRejectLocalProxy = true
         case .transaction(let value):
             guard value.startedAt > clearedAt, !ignoredIDs.contains(value.id) else { return }
             if let index = transactions.firstIndex(where: { $0.id == value.id }) {
@@ -423,6 +426,15 @@ final class CustomsViewModel: ObservableObject {
         guard let session = downloadSession, session.expiresAt > Date(), session.urls.contains(url) else { return }
         NSPasteboard.general.clearContents(); NSPasteboard.general.setString(url, forType: .string)
     }
+    func copyDiagnostic(for transaction: CustomsTransaction) {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        if pasteboard.setString(transaction.diagnosticSummary, forType: .string) {
+            message = "已复制诊断信息，不含请求头、查询参数或正文。分享前请检查域名及错误原文。"
+        } else {
+            message = "未能复制诊断信息，请重试。"
+        }
+    }
     func copyCurl(original: Bool = false) {
         guard let curl = selectedTransaction?.curl(original: original) else { message = "仅完整且成功结束的 HTTP 请求支持复制；隧道/截断/失败请求不可完整重放"; return }
         NSPasteboard.general.clearContents(); NSPasteboard.general.setString(curl, forType: .string)
@@ -460,6 +472,7 @@ final class CustomsViewModel: ObservableObject {
     func shutdown() {
         stopCertificateDownload()
         epoch = UUID(); server?.stop(); server = nil; listeningPort = nil; isRunning = false; isStarting = false
+        didRejectLocalProxy = false
         refreshSystemProxyMatch()
         for index in transactions.indices where transactions[index].finishedAt == nil {
             transactions[index].error = "代理已停止，连接已取消"

@@ -1,3 +1,4 @@
+import Compression
 import Foundation
 import Darwin
 import XCTest
@@ -173,8 +174,50 @@ nonisolated final class CustomsPresentationTests: XCTestCase {
         assertDecodeFailure(Data([1, 2]), encoding: " Zstd ", expected: .unsupported("zstd"))
     }
 
-    func testBrotliIsRejectedEvenInsideStack() throws {
-        assertDecodeFailure(try compressed(Data("not brotli".utf8)), encoding: "br, gzip", expected: .unsupported("br"))
+    // RFC 7932 response bytes generated with Node's brotliCompressSync, not the decoder under test.
+    private static let brotliJSON = Data([11, 13, 128, 123, 34, 109, 101, 115, 115, 97, 103, 101, 34, 58, 34,
+                                         230, 181, 183, 229, 133, 179, 32, 66, 114, 111, 116, 108, 105, 34, 125, 3])
+
+    func testBrotliDecodesTextAndEncodingStack() throws {
+        let body = Data(#"{"message":"海关 Brotli"}"#.utf8)
+        let wire = Self.brotliJSON
+        let output = try CustomsBodyDecoder.decode(data: wire, contentEncoding: " Br ", truncated: false)
+        XCTAssertEqual(output.data, body)
+        XCTAssertEqual(output.decodedEncodings, ["br"])
+        let stacked = try CustomsBodyDecoder.decode(data: compressed(wire), contentEncoding: "br, gzip", truncated: false)
+        XCTAssertEqual(stacked.data, body)
+        XCTAssertEqual(stacked.decodedEncodings, ["br", "gzip"])
+    }
+
+    func testBrotliRejectsInvalidTrailingAndIncompleteStreams() {
+        let wire = Self.brotliJSON
+        assertDecodeFailure(Data([0xff, 0xff, 0xff]), encoding: "br", expected: .invalidStream)
+        assertDecodeFailure(wire + Data([0xff]), encoding: "br", expected: .invalidStream)
+        XCTAssertThrowsError(try CustomsBodyDecoder.decode(data: Data(wire.dropLast()), contentEncoding: "br", truncated: false))
+        assertDecodeFailure(wire, encoding: "br", truncated: true, expected: .truncated)
+    }
+
+    func testBrotliEnforcesExpandedSizeLimit() throws {
+        for size in [CustomsBodyDecoder.outputLimit, CustomsBodyDecoder.outputLimit + 1] {
+            let body = Data(repeating: 0x61, count: size)
+            var wire = Data(count: 4096)
+            let count = wire.withUnsafeMutableBytes { out in
+                body.withUnsafeBytes { input in
+                    compression_encode_buffer(out.bindMemory(to: UInt8.self).baseAddress!, out.count,
+                                              input.bindMemory(to: UInt8.self).baseAddress!, input.count,
+                                              nil, COMPRESSION_BROTLI)
+                }
+            }
+            XCTAssertGreaterThan(count, 0)
+            wire.count = count
+            if size == CustomsBodyDecoder.outputLimit {
+                let output = try CustomsBodyDecoder.decode(data: wire, contentEncoding: "br", truncated: false)
+                XCTAssertEqual(output.data, body)
+            } else {
+                assertDecodeFailure(wire, encoding: "br", expected: .outputTooLarge)
+                assertDecodeFailure(wire, encoding: "gzip, br", expected: .outputTooLarge)
+            }
+        }
     }
 
     func testTooManyEncodingLayersAreRejected() throws {
@@ -190,7 +233,7 @@ nonisolated final class CustomsPresentationTests: XCTestCase {
     }
 
     func testEmptyCompressedInputIsTruncated() {
-        for encoding in ["gzip", "deflate"] {
+        for encoding in ["gzip", "deflate", "br"] {
             assertDecodeFailure(Data(), encoding: encoding, expected: .truncated)
         }
     }
@@ -204,6 +247,43 @@ nonisolated final class CustomsPresentationTests: XCTestCase {
         let output = try CustomsBodyDecoder.decode(data: body, contentEncoding: " identity, ", truncated: true)
         XCTAssertEqual(output.data, Data(body.prefix(512 * 1024)))
         XCTAssertTrue(output.decodedEncodings.isEmpty)
+    }
+
+    func testFailedCONNECTCanCopyDiagnosticWithoutReplayingOrIncludingRequestData() {
+        var transaction = CustomsTransaction(method: "CONNECT", url: "https://example.test:443")
+        transaction.isTunnel = true
+        transaction.httpsHandling = .disabled
+        transaction.advance(to: .dns)
+        transaction.statusCode = 502
+        transaction.responseIsLocal = true
+        transaction.error = "DNS 解析超时"
+        transaction.requestHeaders = [.init(name: "Authorization", value: "secret-header")]
+        transaction.requestBody = Data("secret-body".utf8)
+        transaction.finishTiming()
+
+        let summary = transaction.diagnosticSummary
+        XCTAssertNil(transaction.curl())
+        XCTAssertTrue(summary.contains("目标：example.test:443"))
+        XCTAssertTrue(summary.contains("状态：502（海关生成，非源站响应）"))
+        XCTAssertTrue(summary.contains("失败阶段：\(CustomsRequestPhase.dns.title)"))
+        XCTAssertTrue(summary.contains("错误：DNS 解析超时"))
+        XCTAssertTrue(transaction.connectNotice.contains("Mac 解析目标域名"))
+        XCTAssertFalse(summary.contains("secret-header"))
+        XCTAssertFalse(summary.contains("secret-body"))
+    }
+
+    func testDiagnosticDoesNotCopyRawURLAndDoesNotTreatCONNECTStatusAsOriginStatus() {
+        var transaction = completedTransaction()
+        transaction.url = "https://example.test/private-path?access_token=secret-query#secret-fragment"
+        let summary = transaction.diagnosticSummary
+        XCTAssertTrue(summary.contains("目标：example.test"))
+        XCTAssertFalse(summary.contains("private-path"))
+        XCTAssertFalse(summary.contains("secret-query"))
+        XCTAssertFalse(summary.contains("secret-fragment"))
+
+        transaction.method = "CONNECT"
+        transaction.isTunnel = true
+        XCTAssertTrue(transaction.diagnosticSummary.contains("200（CONNECT 状态，非接口响应）"))
     }
 
     private func completedTransaction(body: Data = Data()) -> CustomsTransaction {

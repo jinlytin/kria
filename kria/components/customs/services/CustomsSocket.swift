@@ -64,8 +64,8 @@ nonisolated final class CustomsSocket: @unchecked Sendable {
             }
         }
     }
-    func read(into buffer: UnsafeMutableRawPointer, count: Int, allowsIdle: Bool = false) throws -> Int {
-        let deadline = allowsIdle ? Date.distantFuture : Date().addingTimeInterval(Self.ioTimeout)
+    func read(into buffer: UnsafeMutableRawPointer, count: Int, timeout: TimeInterval? = CustomsSocket.ioTimeout) throws -> Int {
+        let deadline = timeout.map { Date().addingTimeInterval($0) } ?? .distantFuture
         while true {
             lock.lock()
             if cancelled { lock.unlock(); throw CustomsBackendError.message("连接已取消") }
@@ -521,7 +521,7 @@ nonisolated protocol CustomsTransport: AnyObject, Sendable {
 
 nonisolated protocol CustomsRelayTransport: CustomsTransport {
     var socket: CustomsSocket { get }
-    func read(maximum: Int, allowsIdle: Bool) throws -> Data
+    func read(maximum: Int, timeout: TimeInterval?) throws -> Data
     func finishWriting()
 }
 
@@ -529,10 +529,10 @@ nonisolated final class CustomsPlainTransport: CustomsRelayTransport, @unchecked
     let socket: CustomsSocket
     init(_ socket: CustomsSocket) { self.socket = socket }
     func finishWriting() { socket.shutdownWrite() }
-    func read(maximum: Int = 32_768) throws -> Data { try read(maximum: maximum, allowsIdle: false) }
-    func read(maximum: Int = 32_768, allowsIdle: Bool) throws -> Data {
+    func read(maximum: Int = 32_768) throws -> Data { try read(maximum: maximum, timeout: CustomsSocket.ioTimeout) }
+    func read(maximum: Int, timeout: TimeInterval?) throws -> Data {
         var data = Data(count: maximum)
-        let count = try data.withUnsafeMutableBytes { try socket.read(into: $0.baseAddress!, count: maximum, allowsIdle: allowsIdle) }
+        let count = try data.withUnsafeMutableBytes { try socket.read(into: $0.baseAddress!, count: maximum, timeout: timeout) }
         data.count = count; return data
     }
     func write(_ data: Data) throws {

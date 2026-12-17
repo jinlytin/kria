@@ -15,13 +15,16 @@ nonisolated final class CustomsProxyServer: @unchecked Sendable {
     private var recording = true
     private let certificateAuthority: CustomsCertificateAuthority
     private let upstreamTrustAnchors: [SecCertificate]?
+    private let connectReadTimeout: TimeInterval
     /// nil anchors use the system trust store. Explicit anchors are for isolated tests;
     /// even with anchors, certificate validity and hostname are always evaluated.
     init(certificateAuthority: CustomsCertificateAuthority = .shared,
          upstreamTrustAnchors: [SecCertificate]? = nil,
+         connectReadTimeout: TimeInterval = CustomsSocket.ioTimeout,
          onEvent: @escaping @Sendable (CustomsProxyEvent) -> Void) {
         self.certificateAuthority = certificateAuthority
         self.upstreamTrustAnchors = upstreamTrustAnchors
+        self.connectReadTimeout = connectReadTimeout
         self.onEvent = onEvent
     }
     deinit { stop() }
@@ -80,6 +83,7 @@ nonisolated final class CustomsProxyServer: @unchecked Sendable {
         emit(.failed(error.localizedDescription)); emit(.stopped)
     }
     private func acceptLoop(_ socket: CustomsSocket, configuration: CustomsProxyConfiguration, token: UUID) {
+        var reportedLocalProxyDenial = false
         while isActive(token) {
             do {
                 // Poll timeouts are only an idle wake-up, not listener failures.
@@ -87,7 +91,13 @@ nonisolated final class CustomsProxyServer: @unchecked Sendable {
                 catch { if !isActive(token) { return }; continue }
                 guard let client = try socket.acceptClient() else { continue }
                 guard configuration.allowLocalProxy || client.hasRemoteIPv4Peer else {
-                    client.cancel(); continue
+                    client.cancel()
+                    // Report at most once per start, without reading or recording the request.
+                    if !reportedLocalProxyDenial {
+                        reportedLocalProxyDenial = true
+                        emit(.localProxyDenied)
+                    }
+                    continue
                 }
                 let session = Session(client: client)
                 lock.lock()
@@ -220,7 +230,7 @@ nonisolated final class CustomsProxyServer: @unchecked Sendable {
                     let remoteTransport = CustomsPlainTransport(remote)
                     try remoteTransport.write(reader.takeBuffered())
                     phase(.tunnel, state: state, enabled: recordEnabled)
-                    try relay(plain, remoteTransport, session: session)
+                    try relay(plain, remoteTransport, mode: .connect, session: session)
                     state.mutate { $0.finishTiming() }; record(state, enabled: recordEnabled)
                     return
                 }
@@ -298,7 +308,7 @@ nonisolated final class CustomsProxyServer: @unchecked Sendable {
                     record(state, enabled: recordEnabled)
                     responseStarted = true
                     try client.write(switching.wire)
-                    try relay(client, upstream, session: session,
+                    try relay(client, upstream, mode: .webSocket, session: session,
                               clientBuffered: reader.takeBuffered(), remoteBuffered: responseReader.takeBuffered())
                     state.finish()
                     record(state, enabled: recordEnabled)
@@ -381,10 +391,16 @@ nonisolated final class CustomsProxyServer: @unchecked Sendable {
             }
         }
     }
-    private func relay(_ client: any CustomsRelayTransport, _ remote: any CustomsRelayTransport,
+    private enum RelayMode { case connect, webSocket }
+
+    private func relay(_ client: any CustomsRelayTransport, _ remote: any CustomsRelayTransport, mode: RelayMode,
                        session: Session, clientBuffered: Data = Data(), remoteBuffered: Data = Data()) throws {
-        client.socket.enableKeepalive()
-        remote.socket.enableKeepalive()
+        // A raw CONNECT can carry any protocol. Reserve unbounded idle reads for a verified 101.
+        let readTimeout = mode == .connect ? connectReadTimeout : nil
+        if mode == .webSocket {
+            client.socket.enableKeepalive()
+            remote.socket.enableKeepalive()
+        }
         let group = DispatchGroup()
         let result = TunnelResult()
         for (source, destination, buffered, sourceName, destinationName) in [
@@ -397,7 +413,7 @@ nonisolated final class CustomsProxyServer: @unchecked Sendable {
                     if !buffered.isEmpty { try destination.write(buffered) }
                     while true {
                         let data: Data
-                        do { data = try source.read(maximum: 32_768, allowsIdle: true) }
+                        do { data = try source.read(maximum: 32_768, timeout: readTimeout) }
                         catch { throw CustomsBackendError.message("读取\(sourceName)失败：\(error.localizedDescription)") }
                         if data.isEmpty {
                             if destination is CustomsTLSTransport {
@@ -407,8 +423,8 @@ nonisolated final class CustomsProxyServer: @unchecked Sendable {
                                 }
                             } else {
                                 destination.finishWriting()
-                                if result.beginDrain() {
-                                    // Bound a half-closed connection without limiting healthy idle connections.
+                                if mode == .webSocket && result.beginDrain() {
+                                    // CONNECT reads already time out. Bound the drain of an upgraded connection.
                                     DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + CustomsSocket.ioTimeout) { [weak result, weak session] in
                                         let timeout = CustomsBackendError.message("隧道半关闭后等待对端结束超时")
                                         if result?.end(timeout) == true { session?.cancel() }

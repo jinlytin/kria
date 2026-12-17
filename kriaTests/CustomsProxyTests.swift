@@ -19,6 +19,7 @@ nonisolated final class CustomsProxyTests: XCTestCase {
         let lock = NSLock(); var values: [CustomsTransaction] = []; var failures: [String] = []
         let started = DispatchSemaphore(value: 0); let finished = DispatchSemaphore(value: 0)
         let changed = DispatchSemaphore(value: 0); let stopped = DispatchSemaphore(value: 0)
+        let localProxyDenied = DispatchSemaphore(value: 0)
         func waitForTransaction(where predicate: (CustomsTransaction) -> Bool) -> CustomsTransaction? {
             let deadline = DispatchTime.now() + 5
             while true {
@@ -30,6 +31,7 @@ nonisolated final class CustomsProxyTests: XCTestCase {
             switch event {
             case .started: started.signal()
             case .stopped: stopped.signal()
+            case .localProxyDenied: localProxyDenied.signal()
             case .transaction(let transaction):
                 lock.lock(); values.append(transaction); lock.unlock()
                 changed.signal()
@@ -110,6 +112,7 @@ nonisolated final class CustomsProxyTests: XCTestCase {
         let count = recv(client.descriptor, &byte, 1, 0)
         let error = errno
         XCTAssertTrue(count == 0 || (count == -1 && error == ECONNRESET), "Loopback should be closed before reading HTTP")
+        XCTAssertEqual(events.localProxyDenied.wait(timeout: .now() + 3), .success)
         XCTAssertTrue(events.transactions.isEmpty)
         XCTAssertTrue(events.serverFailures.isEmpty)
     }
@@ -330,6 +333,54 @@ nonisolated final class CustomsProxyTests: XCTestCase {
             XCTAssertThrowsError(try CustomsSocket.connect(host: "127.0.0.1", port: proxyPort, proxyPort: proxyPort) { _ in })
         }
     }
+    func testIdleCONNECTClosesWhileUpgradedWebSocketStaysUsable() throws {
+        let connectOrigin = try CustomsSocket.listen(port: 0, lan: false)
+        let wsOrigin = try CustomsSocket.listen(port: 0, lan: false)
+        defer { connectOrigin.cancel(); wsOrigin.cancel() }
+        let proxyPort = try Self.reservedPort()
+        let events = Events(), proxy = CustomsProxyServer(connectReadTimeout: 0.5) { events.receive($0) }
+        defer { proxy.stop() }
+        try proxy.start(configuration: .init(port: proxyPort, listenOnLAN: false, allowLocalProxy: true,
+            decryptHTTPS: false, sslHosts: [], rewriteEnabled: false, headerRules: []))
+        XCTAssertEqual(events.started.wait(timeout: .now() + 5), .success)
+
+        let wsSocket = try CustomsSocket.connect(host: "127.0.0.1", port: proxyPort, proxyPort: 0) { _ in }
+        let wsDeadline = Self.readDeadline(wsSocket)
+        defer { wsDeadline.cancel(); wsSocket.cancel() }
+        let ws = CustomsPlainTransport(wsSocket), wsReader = CustomsHTTPReader(ws)
+        let wsAuthority = "127.0.0.1:\(wsOrigin.localPort)"
+        try ws.write(Data("GET ws://\(wsAuthority)/ws HTTP/1.1\r\nHost: \(wsAuthority)\r\n\(Self.webSocketHeaders)\r\n".utf8))
+        let wsPeerSocket = try Self.accepted(wsOrigin)
+        let wsPeerDeadline = Self.readDeadline(wsPeerSocket)
+        defer { wsPeerDeadline.cancel(); wsPeerSocket.cancel() }
+        let wsPeer = CustomsPlainTransport(wsPeerSocket), wsPeerReader = CustomsHTTPReader(wsPeer)
+        XCTAssertTrue(try wsPeerReader.head().isWebSocketUpgrade)
+        try wsPeer.write(Data(Self.webSocketResponse.utf8))
+        XCTAssertEqual(try wsReader.head().status, 101)
+
+        let connectSocket = try CustomsSocket.connect(host: "127.0.0.1", port: proxyPort, proxyPort: 0) { _ in }
+        let connectDeadline = Self.readDeadline(connectSocket)
+        defer { connectDeadline.cancel(); connectSocket.cancel() }
+        let connectClient = CustomsPlainTransport(connectSocket), connectReader = CustomsHTTPReader(connectClient)
+        let connectAuthority = "127.0.0.1:\(connectOrigin.localPort)"
+        try connectClient.write(Data("CONNECT \(connectAuthority) HTTP/1.1\r\nHost: \(connectAuthority)\r\n\r\n".utf8))
+        let connectPeerSocket = try Self.accepted(connectOrigin)
+        let connectPeerDeadline = Self.readDeadline(connectPeerSocket)
+        defer { connectPeerDeadline.cancel(); connectPeerSocket.cancel() }
+        XCTAssertEqual(try connectReader.head().status, 200)
+        let final = try finalTransaction(events, method: "CONNECT")
+        XCTAssertEqual(final.phase, .tunnel)
+        XCTAssertTrue(final.error?.contains("超时") == true)
+        XCTAssertTrue(try connectReader.block(maximum: 1).isEmpty)
+        XCTAssertTrue(try CustomsPlainTransport(connectPeerSocket).read(maximum: 1).isEmpty)
+
+        // The same proxy still forwards in both directions after a longer idle period than CONNECT allows.
+        try ws.write(Self.clientFrame)
+        XCTAssertEqual(try wsPeerReader.exact(Self.clientFrame.count), Self.clientFrame)
+        try wsPeer.write(Self.serverFrame)
+        XCTAssertEqual(try wsReader.exact(Self.serverFrame.count), Self.serverFrame)
+    }
+
     /// The accepted socket has one owner: no transport or timeout closure retains it.
     /// Releasing it with abortive linger closes at deinit, rather than shutdown via cancel().
     private static func resetOriginAfterPayload(_ listener: CustomsSocket, tlsClientHello: Bool) throws {
@@ -479,7 +530,8 @@ nonisolated final class CustomsProxyTests: XCTestCase {
         let authority = "127.0.0.1:\(origin.localPort)"
         let originDone = DispatchSemaphore(value: 0)
         DispatchQueue.global().async {
-            for shouldReceiveRequest in [true, false] {
+            // Plain CONNECT, decrypted and trusted, then decrypted and rejected by the client.
+            for expectedDebugHeader: [String]? in [[], ["test-lane"], nil] {
                 defer { originDone.signal() }
                 do {
                     let socket = try Self.accepted(origin)
@@ -487,29 +539,24 @@ nonisolated final class CustomsProxyTests: XCTestCase {
                     let tls = try CustomsTLSTransport(socket: socket, host: "127.0.0.1", identity: identity)
                     try tls.handshake()
                     let reader = CustomsHTTPReader(tls)
-                    guard shouldReceiveRequest else {
+                    guard let expectedDebugHeader else {
                         XCTAssertThrowsError(try reader.head(), "客户端拒绝证书时，不得转发应用请求")
                         return
                     }
-                    XCTAssertEqual(try reader.head().firstLine, "GET /ordinary-https HTTP/1.1")
+                    let request = try reader.head()
+                    XCTAssertEqual(request.firstLine, "GET /ordinary-https HTTP/1.1")
+                    XCTAssertEqual(request.values("x-debug-lane"), expectedDebugHeader)
                     try tls.write(Data("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".utf8))
                     tls.closeGracefully()
                 } catch { XCTFail("HTTPS 源站：\(error)") }
             }
         }
-        let events = Events()
-        let proxy = CustomsProxyServer(certificateAuthority: proxyCA, upstreamTrustAnchors: [originRoot]) { events.receive($0) }
-        defer { proxy.stop() }
-        try proxy.start(configuration: .init(port: proxyPort, listenOnLAN: false, allowLocalProxy: true,
-            decryptHTTPS: true, sslHosts: ["*"], rewriteEnabled: false, headerRules: []))
-        XCTAssertEqual(events.started.wait(timeout: .now() + 5), .success)
-
         // Exercise system curl rather than sharing the proxy's TLS implementation for the client.
-        func curl(ca: CustomsCertificateAuthority) throws -> (Int32, String) {
+        func curl(through port: UInt16, trusting ca: CustomsCertificateAuthority) throws -> (Int32, String) {
             let process = Process(), output = Pipe()
             process.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
             process.arguments = ["--disable", "--silent", "--show-error", "--max-time", "8", "--noproxy", "",
-                                 "--proxy", "http://127.0.0.1:\(proxyPort)", "--cacert", ca.certificateURL.path,
+                                 "--proxy", "http://127.0.0.1:\(port)", "--cacert", ca.certificateURL.path,
                                  "--write-out", " CONNECT=%{http_connect} HTTPS=%{http_code}", "https://\(authority)/ordinary-https"]
             process.standardInput = FileHandle.nullDevice
             process.standardOutput = output; process.standardError = output
@@ -519,14 +566,38 @@ nonisolated final class CustomsProxyTests: XCTestCase {
             return (process.terminationStatus, String(decoding: data, as: UTF8.self))
         }
 
-        let trusted = try curl(ca: proxyCA)
+        let rules = [CustomsHeaderRule(name: "X-Debug-Lane", value: "test-lane")]
+        let tunnelEvents = Events(), tunnelProxy = CustomsProxyServer { tunnelEvents.receive($0) }
+        let tunnelPort = try Self.reservedPort()
+        defer { tunnelProxy.stop() }
+        try tunnelProxy.start(configuration: .init(port: tunnelPort, listenOnLAN: false, allowLocalProxy: true,
+            decryptHTTPS: false, sslHosts: ["*"], rewriteEnabled: true, headerRules: rules))
+        XCTAssertEqual(tunnelEvents.started.wait(timeout: .now() + 5), .success)
+        let opaque = try curl(through: tunnelPort, trusting: originCA)
+        XCTAssertEqual(opaque.0, 0, opaque.1)
+        XCTAssertEqual(opaque.1, "ok CONNECT=200 HTTPS=200")
+        XCTAssertEqual(originDone.wait(timeout: .now() + 5), .success)
+        let tunnel = try XCTUnwrap(tunnelEvents.waitForTransaction { $0.method == "CONNECT" && $0.statusCode == 200 })
+        XCTAssertEqual(tunnel.httpsHandling, .disabled)
+        XCTAssertTrue(tunnel.isTunnel)
+        XCTAssertTrue(tunnel.responseBody.isEmpty)
+        XCTAssertTrue(tunnelEvents.transactions.allSatisfy { $0.method == "CONNECT" })
+        tunnelProxy.stop()
+
+        let events = Events()
+        let proxy = CustomsProxyServer(certificateAuthority: proxyCA, upstreamTrustAnchors: [originRoot]) { events.receive($0) }
+        defer { proxy.stop() }
+        try proxy.start(configuration: .init(port: proxyPort, listenOnLAN: false, allowLocalProxy: true,
+            decryptHTTPS: true, sslHosts: ["*"], rewriteEnabled: true, headerRules: rules))
+        XCTAssertEqual(events.started.wait(timeout: .now() + 5), .success)
+        let trusted = try curl(through: proxyPort, trusting: proxyCA)
         XCTAssertEqual(trusted.0, 0, trusted.1)
         XCTAssertEqual(trusted.1, "ok CONNECT=200 HTTPS=200")
         XCTAssertEqual(originDone.wait(timeout: .now() + 5), .success)
         let request = try finalTransaction(events, method: "GET")
         XCTAssertEqual(request.responseBody, Data("ok".utf8))
 
-        let untrusted = try curl(ca: originCA)
+        let untrusted = try curl(through: proxyPort, trusting: originCA)
         XCTAssertEqual(untrusted.0, 60, untrusted.1)
         XCTAssertTrue(untrusted.1.contains("CONNECT=200 HTTPS=000"), untrusted.1)
         XCTAssertEqual(originDone.wait(timeout: .now() + 5), .success)

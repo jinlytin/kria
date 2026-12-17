@@ -27,9 +27,19 @@ struct CustomsWorkspaceView: View {
                 }
             }
             .padding(.horizontal, 14).padding(.bottom, 10)
+            if !vm.allowLocalProxy && (vm.systemProxyMatch != nil || (vm.isRunning && vm.didRejectLocalProxy)) {
+                HStack(spacing: 8) {
+                    Label("本机代理未开启，本机连接不会被转发。若要调试这台 Mac，请停止海关，在代理设置中开启「允许本机使用代理」后重新启动。",
+                          systemImage: "exclamationmark.triangle.fill")
+                    Spacer(minLength: 0)
+                    Button("代理设置") { sheet = .settings }
+                }
+                .font(.caption).foregroundStyle(.orange)
+                .padding(.horizontal, 14).padding(.bottom, 8)
+            }
             if let match = vm.systemProxyMatch, !vm.allowLocalProxy || (!vm.isRunning && !vm.isStarting) {
-                let reason = vm.allowLocalProxy ? "代理未运行。" : "海关未允许本机使用代理。"
-                Label("macOS 的 \(match.protocols) 代理仍指向本机 \(match.port) 端口。\(reason)\(CustomsProxyDisconnectAlert.recovery)",
+                let reason = vm.allowLocalProxy ? "海关代理未运行。" : "如果不调试本机，请关闭为海关配置的系统代理。"
+                Label("macOS 的 \(match.protocols) 代理仍指向本机 \(match.port) 端口。\(reason)请到「系统设置 → 网络 → 当前网络 → 详细信息 → 代理」恢复原配置。",
                       systemImage: "exclamationmark.triangle.fill")
                     .font(.caption).foregroundStyle(.orange)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -38,7 +48,7 @@ struct CustomsWorkspaceView: View {
             if !vm.decryptHTTPS && vm.transactions.contains(where: { $0.isTunnel && $0.method == "CONNECT" }) {
                 HStack(spacing: 8) {
                     Image(systemName: "lock.shield")
-                    Text("HTTPS 解密未开启：CONNECT 只记录隧道连接，不显示其中的真实请求与响应。")
+                    Text("HTTPS 解密未开启：CONNECT 只记录隧道连接，不显示请求路径和正文，也不会注入 swimlane 等 Header。")
                     Spacer(minLength: 0)
                     Button("HTTPS 设置") { sheet = .settings }
                         .help("停止代理后开启 HTTPS 解密；手机还需完全信任 CA，再重新发起请求")
@@ -409,6 +419,8 @@ private struct CustomsHostList: View {
         .accessibilityLabel("\(transaction.method)，\(transaction.url)，\(CustomsDisplay.status(transaction))")
         .accessibilityValue(selected ? "已选中" : "未选中")
         .contextMenu {
+            Button("复制诊断信息") { vm.copyDiagnostic(for: transaction) }
+            Divider()
             Button("复制改写后请求 cURL") { vm.selectTreeTransaction(id: transaction.id); vm.copyCurl() }
                 .disabled(!transaction.canCopyCurl)
             Button("复制原始请求 cURL") { vm.selectTreeTransaction(id: transaction.id); vm.copyCurl(original: true) }
@@ -509,7 +521,12 @@ private struct CustomsTransactionTable: View {
             .font(.caption)
             .contextMenu(forSelectionType: UUID.self) { ids in
                 let id = ids.count == 1 ? ids.first : nil
-                let canCopy = id.flatMap { selected in vm.transactions.first { $0.id == selected } }?.canCopyCurl == true
+                let transaction = id.flatMap { selected in vm.transactions.first { $0.id == selected } }
+                let canCopy = transaction?.canCopyCurl == true
+                if let transaction {
+                    Button("复制诊断信息") { vm.copyDiagnostic(for: transaction) }
+                    Divider()
+                }
                 Button("复制改写后请求 cURL") { copy(id: id, original: false) }
                     .disabled(!canCopy)
                 Button("复制原始请求 cURL") { copy(id: id, original: true) }
@@ -594,6 +611,12 @@ private struct CustomsTransactionDetail: View {
             HStack {
                 Label("详情", systemImage: "doc.text.magnifyingglass").font(.subheadline.weight(.semibold))
                 Spacer()
+                if let transaction {
+                    Button { vm.copyDiagnostic(for: transaction) } label: {
+                        Label("复制诊断信息", systemImage: "doc.on.doc")
+                    }
+                    .help("复制目标、状态、阶段及错误；不复制请求头、查询参数或正文")
+                }
                 Picker("详情类型", selection: $tab) {
                     ForEach(CustomsDetailTab.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                 }
